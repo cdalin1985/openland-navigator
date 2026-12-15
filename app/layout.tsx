@@ -12,15 +12,14 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
+export const viewport = { width: "device-width", initialScale: 1, viewportFit: "cover", themeColor: "#0d2121" };
+
 export const metadata: Metadata = {
   title: "OpenLand Navigator",
-  description: "Navigation, satellite imagery, parcel ownership, and public access in one map.",
+  description: "Find potential mining claim sites in Montana, check past production, track prospects and prepare a recorded claim for sale.",
   applicationName: "OpenLand",
   appleWebApp: { capable: true, statusBarStyle: "black-translucent", title: "OpenLand" },
   manifest: "/manifest.webmanifest",
-  other: {
-    "codex-preview": "development",
-  },
   icons: {
     icon: "/favicon.svg",
     shortcut: "/favicon.svg",
