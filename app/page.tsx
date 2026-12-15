@@ -16,7 +16,7 @@ import VectorSource from "ol/source/Vector";
 import Cluster from "ol/source/Cluster";
 import { boundingExtent, getHeight, getWidth } from "ol/extent";
 import { fromLonLat, toLonLat, transformExtent } from "ol/proj";
-import { Circle, Fill, Stroke, Style } from "ol/style";
+import { Circle, Fill, Stroke, Style, Text } from "ol/style";
 import "ol/ol.css";
 import Attribution from "ol/control/Attribution";
 import type BaseLayer from "ol/layer/Base";
@@ -30,12 +30,18 @@ import { checkLandSmart, loadAllAreas, offlineFlowlines, type BBox } from "./lib
 import OfflineAreas from "./components/OfflineAreas";
 import RecentClosures from "./components/RecentClosures";
 import { loadClaimChanges, recentClosureIds } from "./lib/claim-changes";
-import { HOTSPOTS, HOTSPOTS_CHECKED } from "./lib/hotspots";
+import { HOTSPOTS } from "./lib/hotspots";
 import Polygon from "ol/geom/Polygon";
 import cabinData from "./data/mt-cabins.json";
-import { CABIN_KINDS, KIND_LABEL, RESERVATION_PHONE, cabinSubtitle, searchCabins, type Cabin, type CabinData } from "./lib/cabins";
+import { KIND_LABEL, RESERVATION_PHONE, cabinSubtitle, searchCabins, type Cabin, type CabinData } from "./lib/cabins";
 import { MARKER_MIN_ZOOM, MONTANA_BBOX, clipToMontana, loadClaimMarkers, markerNote, type ClaimMarker } from "./lib/claim-markers";
-import { CLAIM_ICON, RECENT_KEY_ICON, RENTAL_ICON } from "./lib/map-icons";
+import { Icon, Wordmark } from "./components/Icon";
+import ProspectBook, { ReferenceLinks, useProspects } from "./components/ProspectBook";
+import ScanResults, { useScan } from "./components/ScanResults";
+import { researchNotes, download, type Prospect } from "./lib/prospects";
+import { ARCHIVE, coords, findingFor, footprintConflicts, historyAt, mineralNames, MLRS, namesMatch, mrdsLink, usgsRecord, positionId, screen,
+  type Target, type Sample, type ScanMode, type OldCase } from "./lib/prospecting";
+import { MRDS_URL as MRDS } from "./lib/geologist";
 import { claimClusterStyle, rentalStyle } from "./lib/map-styles";
 
 const CABINS = (cabinData as unknown as CabinData).cabins;
@@ -49,7 +55,6 @@ type Parcel = {
   TotalValue?: number; PARCELID?: string; CountyName?: string;
   LegalDescriptionShort?: string;
 };
-type Destination = { display_name: string; lon: string; lat: string };
 type Place = {
   id: string; name: string; address: string; lat: number; lon: number; category: string; cabinId?: number;
 };
@@ -66,23 +71,37 @@ type MineralIntel = {
   radiusMiles: number; records: MineralRecord[]; commodities: string[];
   reportedProductionCount: number; leadCount: number; source: string; sourceUrl: string;
 };
-type NavTab = "explore" | "routes" | "saved" | "more";
-type SavedLocation = {
-  id: string; label: string; type: "place" | "parcel" | "claim" | "map point";
-  lon: number; lat: number;
+type Panel = "find" | "area" | "producers" | "recent" | "site" | "saved" | "sale" | "layers" | "tools" | "cabin";
+const titles: Record<Panel, string> = {
+  find: "Find mining claims", area: "Map scan", producers: "Past producers", recent: "Recent closures",
+  site: "Land check", saved: "My prospects", sale: "Sale prep", layers: "Map layers", tools: "Field tools", cabin: "Field lodging",
 };
+const defaultLayers = { public: true, claims: true, closedClaims: false, symbols: false, parcels: false, easements: false,
+  roads: false, mvum: false, water: false, peaks: false, places: false, cabins: false };
+const layerNames: Record<keyof typeof defaultLayers, [string, string]> = {
+  public: ["Public surface", "Yellow BLM, green National Forest, blue state"],
+  claims: ["Active records", "Non-closed BLM cases, including pending filings"],
+  closedClaims: ["Closed records", "Recently updated BLM cases in blue. Use Past producers for older history."],
+  symbols: ["Claim symbols", "Circles for active records and squares for closed cases. Numbers group records."],
+  parcels: ["Parcel lines", "Montana cadastral boundaries"],
+  easements: ["Conservation easements", "Check individual restrictions"],
+  roads: ["Roads & highways", "USGS route names and numbers"],
+  mvum: ["Forest motor routes", "USFS vehicle use map. Check seasonal access."],
+  water: ["Rivers, creeks & lakes", "USGS hydrography"],
+  peaks: ["Peaks & gulches", "USGS geographic names"],
+  places: ["Towns & counties", "Place labels"],
+  cabins: ["Cabins & lookouts", "Forest Service and BLM rentals"],
+};
+type LayerKey = keyof typeof defaultLayers;
+type Back = "find" | "area" | "producers" | "recent" | "saved";
+
 /** Open turn-by-turn directions in Google Maps (Maps URLs need no API key). */
 function openDirections(lat: number, lon: number) {
   window.open(`https://www.google.com/maps/dir/?api=1&destination=${lat},${lon}`, "_blank", "noopener");
 }
 
-const VERDICT_BG: Record<Verdict["tone"], string> = { unknown: "#7c2d12", no: "#991b1b", ask: "#9a3412", caution: "#0e7490", likely: "#a16207" };
-/** Claim-box nudge buttons: label, feet east, feet north. */
-const NUDGES: Array<[string, number, number]> = [["⬅️", -100, 0], ["⬆️", 0, 100], ["⬇️", 0, -100], ["➡️", 100, 0]];
-const MRDS = "https://services.arcgis.com/v01gqwM5QqNysAAi/ArcGIS/rest/services/Mineral_Resources_Data_System_MRDS_Compact_Version/FeatureServer";
+const NUDGES: Array<[string, number, number]> = [["W", -100, 0], ["N", 0, 100], ["S", 0, -100], ["E", 100, 0]];
 const GEONAMES = "https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer";
-const money = (n?: number) => n ? `$${n.toLocaleString()}` : "Not listed";
-
 
 /** Map a BLM MLRS claim record to the fields the panel shows (names checked against the live layer). */
 function normClaim(raw: Attributes): MiningClaim {
@@ -105,37 +124,52 @@ export default function Home() {
   const offlineSource = useRef(new VectorSource());
   const [isOffline, setIsOffline] = useState(false);
   const overlays = useRef<Record<string, BaseLayer>>({});
-  const inspectRef = useRef<((lon: number, lat: number) => void) | null>(null);
+  const inspectRef = useRef<((point: Target, origin?: Back) => void) | null>(null);
+  const book = useProspects();
+  const scan = useScan();
+  const [panel, setPanel] = useState<Panel>("find");
+  const [back, setBack] = useState<Back>("find");
+  const [folded, setFolded] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [selectedId, setSelectedId] = useState("");
+  const [notice, setNotice] = useState("");
+  const [archived, setArchived] = useState<OldCase[] | null>(null);
+  const [selectedSerial, setSelectedSerial] = useState("");
+  const [historyError, setHistoryError] = useState(false);
+  const [footprint, setFootprint] = useState<string[] | null>(null);
+  const [surveyOpen, setSurveyOpen] = useState(false);
+  const [bendsStatus, setBendsStatus] = useState("");
+  const [mapIssues, setMapIssues] = useState<string[]>([]);
+  const stakeAbort = useRef<AbortController | null>(null);
+  const searchAbort = useRef<AbortController | null>(null);
+  const scanSource = useRef(new VectorSource());
+  const returnPanel = useRef<Panel>("find");
+  const drawer = useRef<HTMLElement>(null);
+  const touch = useRef<number | null>(null);
   const cabinSource = useRef(new VectorSource());
   // Claim icons: one point per BLM claim in view, clustered on the map.
   const activeClaimSource = useRef(new VectorSource());
   const closedClaimSource = useRef(new VectorSource());
   const claimIconLayers = useRef<Record<string, BaseLayer>>({});
   /** Which claim icon layers are switched on (read by the map's move handler). */
-  const claimIconsWanted = useRef({ claims: true, closedClaims: true });
+  const claimIconsWanted = useRef({ claims: false, closedClaims: false });
   const refreshClaimIcons = useRef<(() => void) | null>(null);
   /** Claims the nightly watch saw close in the last 30 days (yellow ring on the map). */
   const recentClosedIds = useRef<Set<string>>(new Set());
   const selectCabinRef = useRef<((cabin: Cabin) => void) | null>(null);
   const selectedCabinId = useRef<number | null>(null);
-  const labelLayers = useRef<Array<ImageLayer<ImageArcGISRest> | TileLayer<XYZ>>>([]);
   const baseLayers = useRef<Record<string, BaseLayer>>({});
   const googleCopyright = useRef<(() => void) | null>(null);
   const inspectSeq = useRef(0);
   const inspectAbort = useRef<AbortController | null>(null);
   const stakeSeq = useRef(0);
   const stakeTimer = useRef<number | undefined>(undefined);
-  const [base, setBase] = useState<"usgs" | "topo" | "google">("usgs");
-  const [layers, setLayers] = useState(false);
-  const [keyOpen, setKeyOpen] = useState(true);
-  const [active, setActive] = useState({ cabins: true, closedClaims: true, mvum: true, parcels: false, public: true, easements: false, claims: true, places: true, roads: true, water: true, peaks: true });
+  const [base, setBase] = useState<"usgs" | "topo" | "google">("topo");
+  const [active, setActive] = useState(defaultLayers);
   const [parcel, setParcel] = useState<Parcel | null>(null);
-  const [parcelOpen, setParcelOpen] = useState(false);
   const [selectedCabin, setSelectedCabin] = useState<Cabin | null>(null);
   const [claimIconNote, setClaimIconNote] = useState("");
-  const [recentOpen, setRecentOpen] = useState(false);
   const [parcelMessage, setParcelMessage] = useState("");
-  const [claim, setClaim] = useState<MiningClaim | null>(null);
   const [activeClaimsList, setActiveClaimsList] = useState<MiningClaim[]>([]);
   const [lapsedClaimsList, setLapsedClaimsList] = useState<MiningClaim[]>([]);
   const [copiedDossier, setCopiedDossier] = useState(false);
@@ -148,39 +182,27 @@ export default function Home() {
   const [surveyUnit, setSurveyUnit] = useState<SurveyUnit | null>(null);
   const [surveyStatus, setSurveyStatus] = useState<"idle" | "loading" | "found" | "none" | "error">("idle");
   const [landCheck, setLandCheck] = useState<LandCheck | null>(null);
-  const [scanError, setScanError] = useState("");
   const [stakeAngle, setStakeAngle] = useState(0);
   const [aiReport, setAiReport] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
-  const [geminiKey, setGeminiKey] = useState(() => typeof window !== "undefined" ? localStorage.getItem("openland-gemini-key") || "" : "");
+  const [geminiKey, setGeminiKey] = useState(() => {
+    try { return typeof window === "undefined" ? "" : localStorage.getItem("openland-gemini-key") ?? ""; }
+    catch { return ""; }
+  });
   const [keyBoxOpen, setKeyBoxOpen] = useState(false);
-  const [appMode, setAppMode] = useState<"beginner" | "staker">("beginner");
   const [digSpots, setDigSpots] = useState<Array<BendSpot & { verdict?: Verdict }>>([]);
-  const [scanOpen, setScanOpen] = useState(false);
-  const [scanLoading, setScanLoading] = useState(false);
-  const [scanResults, setScanResults] = useState<Array<MiningClaim & { lon?: number; lat?: number }>>([]);
-  const [claimOpen, setClaimOpen] = useState(false);
   const [minerals, setMinerals] = useState<MineralIntel | null>(null);
   const [mineralsLoading, setMineralsLoading] = useState(false);
   const [mineralsError, setMineralsError] = useState("");
-  const [clickedLocation, setClickedLocation] = useState<{ lon: number; lat: number } | null>(null);
+  const [clickedLocation, setClickedLocation] = useState<Target | null>(null);
   const [query, setQuery] = useState("");
-  const [destination, setDestination] = useState<Destination | null>(null);
-  const [selectedPlace, setSelectedPlace] = useState<Place | null>(null);
   const [placeResults, setPlaceResults] = useState<Place[]>([]);
   const [searchMessage, setSearchMessage] = useState("");
   const [googleMaps, setGoogleMaps] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [navTab, setNavTab] = useState<NavTab>("explore");
-  const [savedLocations, setSavedLocations] = useState<SavedLocation[]>(() => {
-    if (typeof window === "undefined") return [];
-    try { return JSON.parse(localStorage.getItem("openland-saved-locations") || "[]") as SavedLocation[]; }
-    catch { return []; }
-  });
-
   /** Find up to 3 named-stream bends near the tap, then check land status at each spot. */
   async function findDigSpots(lon: number, lat: number, signal: AbortSignal, isCurrent: () => boolean) {
-    setDigSpots([]);
+    setDigSpots([]); setBendsStatus("Checking stream lines…");
     vectors.current.getFeatures().filter(f => f.get("kind") === "digSpot").forEach(f => vectors.current.removeFeature(f));
     try {
       const q = new URLSearchParams({ f: "json", geometry: `${lon},${lat}`, geometryType: "esriGeometryPoint", inSR: "4326", outSR: "4326", spatialRel: "esriSpatialRelIntersects", distance: "500", units: "esriSRUnit_Meter", outFields: "gnis_name,ftype", returnGeometry: "true" });
@@ -193,14 +215,18 @@ export default function Home() {
       const spots = findBendSpots(flowlines, lon, lat);
       if (!isCurrent()) return;
       spots.forEach(s => { const p = new Feature(new Point(fromLonLat([s.lon, s.lat]))); p.set("kind", "digSpot"); vectors.current.addFeature(p); });
-      setDigSpots(spots);
+      setDigSpots(spots); setBendsStatus(spots.length ? "Checking bend locations…" : "No qualifying stream bend nearby.");
       const verdicts: Verdict[] = [];
       // One spot at a time to stay gentle on BLM's server.
-      for (const s of spots) verdicts.push(landVerdict((await checkLandSmart(s.lon, s.lat, signal)).check));
+      for (const s of spots) {
+        if (!isCurrent()) return;
+        const check = (await checkLandSmart(s.lon, s.lat, signal)).check;
+        verdicts.push({ ...landVerdict(check), short: screen(check).title });
+      }
       if (!isCurrent()) return;
-      setDigSpots(spots.map((s, i) => ({ ...s, verdict: verdicts[i] })));
+      setBendsStatus(""); setDigSpots(spots.map((s, i) => ({ ...s, verdict: verdicts[i] })));
     } catch {
-      // No stream data: show no bend suggestions. Nothing here makes a legal claim.
+      if (isCurrent()) setBendsStatus("Stream records unavailable.");
     }
   }
   /**
@@ -219,7 +245,7 @@ export default function Home() {
       });
       const d = await res.json() as { report?: string; error?: string };
       if (seq === inspectSeq.current) setAiReport(d.report || d.error || "No response");
-    } catch { if (seq === inspectSeq.current) setAiReport("Upstream check failed. Try again."); } finally { setAiLoading(false); }
+    } catch { if (seq === inspectSeq.current) setAiReport("Upstream check failed. Try again."); } finally { if (seq === inspectSeq.current) setAiLoading(false); }
   }
   /** Load USGS MRDS records within 10 miles, nearest first, with their commodities. */
   async function loadMinerals(lon: number, lat: number, signal: AbortSignal, isCurrent: () => boolean) {
@@ -239,7 +265,7 @@ export default function Home() {
         return [{
           id, name: String(a.SITE_NAME || "Unnamed mineral record"),
           status: String(a.DEV_STAT || "Unknown"),
-          url: String(a.URL || `https://mrdata.usgs.gov/mrds/show-mrds.php?dep_id=${id}`),
+          url: mrdsLink(id),
           grade: String(a.Grade || "—"),
           distanceMiles: distanceMiles(lat, lon, y, x), lon: x, lat: y }];
       }).sort((a, b) => a.distanceMiles - b.distanceMiles).slice(0, 20);
@@ -262,8 +288,6 @@ export default function Home() {
         } catch { /* commodities are optional detail */ }
       }
       if (!isCurrent()) return;
-      vectors.current.getFeatures().filter(f => f.get("kind") === "mine").forEach(f => vectors.current.removeFeature(f));
-      nearby.forEach(r => { const mf = new Feature(new Point(fromLonLat([r.lon, r.lat]))); mf.set("kind", "mine"); vectors.current.addFeature(mf); });
       const records: MineralRecord[] = nearby.slice(0, 8).map(record => ({
         ...record,
         distanceMiles: Number(record.distanceMiles.toFixed(2)),
@@ -301,11 +325,19 @@ export default function Home() {
     setStakeChecks(null); setStakeCopied(false);
     if (kind === "placer" && !snap) setSurveyStatus("loading");
     const seq = ++stakeSeq.current;
+    setFootprint(null);
+    stakeAbort.current?.abort();
+    const controller = new AbortController();
+    stakeAbort.current = controller;
+    const { signal } = controller;
     window.clearTimeout(stakeTimer.current);
     stakeTimer.current = window.setTimeout(async () => {
+      void footprintConflicts(corners, signal).then(issues => {
+        if (seq === stakeSeq.current) setFootprint(issues);
+      }).catch(() => { if (seq === stakeSeq.current) setFootprint(["Full outline check unavailable. Verify the entire area with BLM."]); });
       if (kind === "placer" && !snap) {
         try {
-          const unit = await surveyUnitAt(center.lon, center.lat);
+          const unit = await surveyUnitAt(center.lon, center.lat, signal);
           if (seq !== stakeSeq.current) return;
           setSurveyUnit(unit); setSurveyStatus(unit ? "found" : "none");
         } catch {
@@ -317,7 +349,11 @@ export default function Home() {
       const results: Array<{ label: string; verdict: Verdict }> = [];
       for (const [label, [lon, lat]] of points) {
         if (seq !== stakeSeq.current) return;
-        results.push({ label, verdict: landVerdict((await checkLandSmart(lon, lat)).check) });
+        const check = (await checkLandSmart(lon, lat, signal)).check;
+        const verdict = landVerdict(check);
+        const result = screen(check);
+        results.push({ label, verdict: { ...verdict, short: result.title + " — " + result.reason,
+          staking: result.level === "lead" ? "likely" : result.level === "conflict" ? "no" : "unknown" } });
       }
       if (seq === stakeSeq.current) setStakeChecks(results);
     }, 700);
@@ -339,15 +375,18 @@ export default function Home() {
 
   /** Copy the checklist for the box exactly as drawn now (corners, rotation or survey unit, land checks). */
   function copyStakePacket() {
-    if (!stakeCenter) return;
+    if (!stakeCenter || !footprint || !stakeChecks) return;
     const packet = buildStakingPacket({
       kind: claimKind, center: stakeCenter, angleDeg: stakeAngle, corners: stakeCorners,
-      county: parcel?.CountyName, legal: parcel?.LegalDescriptionShort, pointChecks: stakeChecks,
+      county: stakeCenter === clickedLocation ? parcel?.CountyName : undefined,
+      legal: stakeCenter === clickedLocation ? parcel?.LegalDescriptionShort : undefined, pointChecks: stakeChecks,
       surveyDescription: stakeSnap?.description, acres: stakeSnap?.acres,
     });
-    void navigator.clipboard.writeText(packet)
+    const text = (footprint.length ? "STOP · " + footprint.join("\n") : "Outline · No additional mapped conflicts found. Verify full mineral title.") + "\n\n" + packet;
+    if (!navigator.clipboard) { download("staking-checklist.txt", text); return; }
+    void navigator.clipboard.writeText(text)
       .then(() => { setStakeCopied(true); window.setTimeout(() => setStakeCopied(false), 3000); })
-      .catch(() => setStakeCopied(false));
+      .catch(() => download("staking-checklist.txt", text));
   }
 
   function clearCabinSelection() {
@@ -382,12 +421,12 @@ export default function Home() {
         crossOrigin: "anonymous",
         attributions: "USGS The National Map",
       }),
-      visible: false,
+      visible: true,
     });
     baseLayers.current = { usgsImagery, naip, topo };
     const cadastralCredit = "Montana State Library (MSDI Cadastral)";
     const blmCredit = "BLM Mineral & Land Records System";
-    const publicLand = new ImageLayer({ source: new ImageArcGISRest({ url: CAD, params: { LAYERS: "show:2", FORMAT: "png32" }, attributions: cadastralCredit }), opacity: .5 });
+    const publicLand = new ImageLayer({ source: new ImageArcGISRest({ url: CAD, params: { LAYERS: "show:2", FORMAT: "png32" }, attributions: cadastralCredit }), opacity: .42 });
     const easements = new ImageLayer({ source: new ImageArcGISRest({ url: CAD, params: { LAYERS: "show:0", FORMAT: "png32" }, attributions: cadastralCredit }), opacity: .55, visible: false });
     const closedClaims = new ImageLayer({
       className: "ol-layer ol-lapsed-claims",
@@ -396,11 +435,11 @@ export default function Home() {
         params: { LAYERS: "show:0", FORMAT: "png32" },
         attributions: blmCredit,
       }),
-      opacity: 0.85,
-      visible: true,
+      opacity: 0.68,
+      visible: false,
     });
     const claims = new ImageLayer({
-      className: "ol-layer ol-active-claims", source: new ImageArcGISRest({ url: CLAIMS, params: { LAYERS: "show:0", FORMAT: "png32" }, attributions: blmCredit }), opacity: .82 });
+      className: "ol-layer ol-active-claims", source: new ImageArcGISRest({ url: CLAIMS, params: { LAYERS: "show:0", FORMAT: "png32" }, attributions: blmCredit }), opacity: .47 });
     const parcels = new ImageLayer({ source: new ImageArcGISRest({ url: CAD, params: { LAYERS: "show:1", FORMAT: "png32" }, attributions: cadastralCredit }), opacity: .9, minZoom: 9, visible: false });
     const lowZoomReference = new ImageLayer({
       source: new ImageArcGISRest({
@@ -466,16 +505,37 @@ export default function Home() {
     });
     claimIconLayers.current = { claims: activeClaimIcons, closedClaims: closedClaimIcons };
     overlays.current = { closedClaims, parcels, public: publicLand, easements, claims, places: lowZoomReference, water: hydroLabels, roads: roadLabels, mvum, peaks: geographicNames, cabins: cabinLayer };
-    labelLayers.current = [lowZoomReference, hydroLabels, roadLabels, geographicNames];
+    for (const [key, layer] of Object.entries(overlays.current)) layer.setVisible(defaultLayers[key as LayerKey]);
+    activeClaimIcons.setVisible(false); closedClaimIcons.setVisible(false);
+    usgsImagery.setVisible(false); naip.setVisible(false);
+    const markIssue = (name: string, failed: boolean) => setMapIssues(list => {
+      if (list.includes(name) === failed) return list;
+      return failed ? [...list, name] : list.filter(x => x !== name);
+    });
+    for (const [name, layer] of [["Active records", claims], ["Closed records", closedClaims], ["Public surface", publicLand]] as const) {
+      layer.getSource()?.on("imageloaderror", () => markIssue(name, true));
+      layer.getSource()?.on("imageloadend", () => markIssue(name, false));
+    }
+    let topoLoads = 0;
+    topo.getSource()?.on("tileloadend", () => { topoLoads++; markIssue("Topo", false); });
+    topo.getSource()?.on("tileloaderror", () => { if (!topoLoads) markIssue("Topo", true); });
+    const pins = new VectorLayer({
+      source: scanSource.current, zIndex: 40, declutter: true,
+      style: f => new Style({
+        image: new Circle({ radius: 13, fill: new Fill({ color: "#ffca61" }), stroke: new Stroke({ color: "#102423", width: 2 }) }),
+        text: new Text({ text: String(f.get("number")), font: "bold 13px Arial", fill: new Fill({ color: "#0c2020" }) }),
+        zIndex: 1000 - Number(f.get("number")),
+      }),
+    });
     const vector = new VectorLayer({
-      source: vectors.current,
+      source: vectors.current, zIndex: 42,
       style: f => f.get("kind") === "digSpot" ? new Style({ image: new Circle({ radius: 9, fill: new Fill({ color: "#22c55e" }), stroke: new Stroke({ color: "#ffffff", width: 3 }) }), zIndex: 38 }) : f.get("kind") === "mine" ? new Style({ image: new Circle({ radius: 8, fill: new Fill({ color: "#f97316" }), stroke: new Stroke({ color: "#fef08a", width: 3 }) }), zIndex: 34 }) : f.get("kind") === "stakeBox"
         ? new Style({
             stroke: new Stroke({ color: "#facc15", width: 3.5, lineDash: [8, 6] }),
             image: new Circle({ radius: 6, fill: new Fill({ color: "#facc15" }), stroke: new Stroke({ color: "#000", width: 2 }) }),
             zIndex: 35,
           })
-        : new Style({ image: new Circle({ radius: 9, fill: new Fill({ color: "#62f3aa" }), stroke: new Stroke({ color: "#fff", width: 4 }) }) }),
+        : new Style({ image: new Circle({ radius: 9, fill: new Fill({ color: "#ffca61" }), stroke: new Stroke({ color: "#0d2121", width: 4 }) }) }),
     });
     // Saved claims and closures, drawn only while offline (the live map layers can't load then).
     const offlineLayer = new VectorLayer({
@@ -493,10 +553,15 @@ export default function Home() {
     const instance = new Map({
       target: target.current,
       controls: [new Attribution({ collapsible: false })],
-      layers: [usgsImagery, naip, topo, publicLand, easements, claims, closedClaims, parcels, lowZoomReference, hydroLabels, roadLabels, mvum, geographicNames, offlineLayer, activeClaimIcons, closedClaimIcons, cabinLayer, vector],
-      view: new View({ center: fromLonLat([-112.035, 46.685]), zoom: 11.2, minZoom: 5, maxZoom: 20 }),
+      layers: [usgsImagery, naip, topo, publicLand, easements, claims, closedClaims, parcels, lowZoomReference, hydroLabels, roadLabels, mvum, geographicNames, offlineLayer, activeClaimIcons, closedClaimIcons, cabinLayer, vector, pins],
+      view: new View({ center: fromLonLat([-112.109, 46.642]), zoom: 11.75, minZoom: 5, maxZoom: 20 }),
     });
-    const runInspect = async (lon: number, lat: number) => {
+    const runInspect = async (point: Target, origin: Back = "find") => {
+      const { lon, lat } = point;
+      searchAbort.current?.abort(); setBusy(false); setSearchMessage("");
+      stakeAbort.current?.abort(); setSurveyOpen(false); setFootprint(null);
+      setBack(origin); setPanel("site"); setFolded(false); setExpanded(false); setNotice("");
+      setAiLoading(false); setKeyBoxOpen(false); setBendsStatus(""); setDigSpots([]);
       // Cancel the previous tap's lookups and ignore any of its late answers.
       inspectAbort.current?.abort();
       const controller = new AbortController();
@@ -506,31 +571,31 @@ export default function Home() {
       stakeSeq.current++;
       window.clearTimeout(stakeTimer.current);
 
-      setNavTab("explore");
-      setClickedLocation({ lon, lat });
+      setClickedLocation(point); setSelectedSerial(point.historical?.serial || "");
       setCopiedDossier(false);
       setAiReport("");
       setStakeCorners([]); setStakeCenter(null); setStakeChecks(null); setStakeAngle(0);
       setStakeSnap(null); setSurveyUnit(null); setSurveyStatus("idle");
 
-      vectors.current.getFeatures().filter(f => f.get("kind") === "tap" || f.get("kind") === "stakeBox").forEach(f => vectors.current.removeFeature(f));
+      vectors.current.getFeatures().filter(f => f.get("kind") !== "me").forEach(f => vectors.current.removeFeature(f));
       const tapPin = new Feature(new Point(fromLonLat([lon, lat])));
       tapPin.set("kind", "tap");
       vectors.current.addFeature(tapPin);
 
-      setParcel(null); setClaim(null); setActiveClaimsList([]); setLapsedClaimsList([]); setLandCheck(null);
+      setParcel(null); setActiveClaimsList([]); setLapsedClaimsList([]); setLandCheck(null);
       clearCabinSelection();
-      setClaimOpen(false); setParcelOpen(true); setSelectedPlace(null); setPlaceResults([]);
+      setPlaceResults([]); setArchived(null); setHistoryError(false);
       setParcelMessage("Checking BLM claims and land ownership…");
       setMinerals(null); setMineralsError(""); setMineralsLoading(true);
       void loadMinerals(lon, lat, controller.signal, isCurrent);
-      void findDigSpots(lon, lat, controller.signal, isCurrent);
+      void historyAt(point, controller.signal).then(blocks => {
+        if (isCurrent()) setArchived(Array.from(new globalThis.Map(blocks.map(b => [b.record.serial, b.record])).values()));
+      }).catch(() => { if (isCurrent()) setHistoryError(true); });
 
       const { check, parcel: parcelAttrs, publicOwner, active, closed } = await checkLandSmart(lon, lat, controller.signal);
       if (!isCurrent()) return;
       const activeList = active.map(normClaim);
       setActiveClaimsList(activeList);
-      if (activeList[0]) setClaim(activeList[0]);
       setLapsedClaimsList(closed.map(normClaim));
       setParcel(parcelAttrs
         ? (parcelAttrs as Parcel)
@@ -542,9 +607,7 @@ export default function Home() {
     inspectRef.current = runInspect;
 
     const selectCabin = (cabin: Cabin) => {
-      setParcelOpen(false); setClaimOpen(false); setPlaceResults([]); setSearchMessage(""); setLayers(false);
-      setDestination(null); setSelectedPlace(null);
-      setSelectedCabin(cabin); setNavTab("explore");
+      setPanel("cabin"); setSelectedCabin(cabin); setPlaceResults([]); setSearchMessage(""); setFolded(false);
       selectedCabinId.current = cabin.id;
       cabinSource.current.getFeatures().forEach(f => f.set("selected", (f.get("cabin") as Cabin).id === cabin.id));
       cabinSource.current.changed();
@@ -552,7 +615,7 @@ export default function Home() {
       view.animate({ center: fromLonLat([cabin.lon, cabin.lat]), zoom: Math.max(view.getZoom() ?? 0, 11), duration: 600 });
     };
     selectCabinRef.current = selectCabin;
-    const iconLayers: BaseLayer[] = [cabinLayer, activeClaimIcons, closedClaimIcons];
+    const iconLayers: BaseLayer[] = [pins, cabinLayer, activeClaimIcons, closedClaimIcons];
     const iconHit = { layerFilter: (l: BaseLayer) => iconLayers.includes(l) };
     instance.on("pointermove", e => {
       if (e.dragging) return;
@@ -561,6 +624,12 @@ export default function Home() {
     });
     instance.on("singleclick", async e => {
       const hit = instance.forEachFeatureAtPixel(e.pixel, f => f, { ...iconHit, hitTolerance: 10 });
+      const result = hit?.get("result") as { row: Sample; origin: Back } | undefined;
+      if (result) {
+        const { row, origin } = result;
+        instance.getView().animate({ center: fromLonLat([row.lon, row.lat]), zoom: 15, duration: 420 });
+        void runInspect(row, origin); return;
+      }
       const hitCabin = hit?.get("cabin") as Cabin | undefined;
       if (hitCabin) { selectCabin(hitCabin); return; }
       const members = hit?.get("features") as Feature[] | undefined;
@@ -581,12 +650,16 @@ export default function Home() {
         }, { m: members[0], d: Infinity }).m;
         const marker = nearest.get("marker") as ClaimMarker;
         clearCabinSelection();
-        await runInspect(marker.lon, marker.lat);
+        await runInspect({ lon: marker.lon, lat: marker.lat, name: marker.name, mappedActive: marker.status === "active" || !!marker.covered,
+          historical: marker.status === "closed" ? { lon: marker.lon, lat: marker.lat, serial: marker.id, name: marker.name, product: marker.type } : undefined });
         return;
       }
       clearCabinSelection();
       const [lon, lat] = toLonLat(e.coordinate);
-      await runInspect(lon, lat);
+      if (!clipToMontana([lon - 0.000001, lat - 0.000001, lon + 0.000001, lat + 0.000001])) {
+        setNotice("This land check covers Montana. Select a point in Montana."); setFolded(false); return;
+      }
+      await runInspect({ lon, lat, name: "Map point" });
     });
     map.current = instance;
 
@@ -683,7 +756,7 @@ export default function Home() {
         setGoogleMaps(false);
       }
     })();
-    return () => { inspectAbort.current?.abort(); iconAbort?.abort(); window.clearTimeout(iconTimer); window.clearTimeout(stakeTimer.current); instance.setTarget(undefined); map.current = null; };
+    return () => { searchAbort.current?.abort(); stakeAbort.current?.abort(); inspectAbort.current?.abort(); iconAbort?.abort(); window.clearTimeout(iconTimer); window.clearTimeout(stakeTimer.current); instance.setTarget(undefined); map.current = null; };
   }, []);
 
   useEffect(() => {
@@ -734,752 +807,432 @@ export default function Home() {
   }
 
   
-  /** List closed BLM claims in the current view. A failed lookup is shown as a failure, never as "none". */
-  async function scanAreaForLapsedClaims() {
-    if (!map.current) return;
-    setScanOpen(true);
-    setScanLoading(true);
-    setScanResults([]);
-    setScanError("");
-    try {
-      const ext = map.current.getView().calculateExtent(map.current.getSize());
-      const [minLon, minLat] = toLonLat([ext[0], ext[1]]);
-      const [maxLon, maxLat] = toLonLat([ext[2], ext[3]]);
-      const qp = new URLSearchParams({
-        f: "json",
-        geometry: `${minLon},${minLat},${maxLon},${maxLat}`,
-        geometryType: "esriGeometryEnvelope",
-        inSR: "4326",
-        outSR: "4326",
-        spatialRel: "esriSpatialRelIntersects",
-        outFields: "*",
-        returnGeometry: "true",
-        resultRecordCount: "200",
-      });
-      const features = await arcgisFeatures(`${CLAIMS_CLOSED}/0/query?${qp}`);
-      const seen = new Set<string>();
-      const items: Array<MiningClaim & { lon?: number; lat?: number }> = [];
-      for (const f of features) {
-        const c = normClaim(f.attributes ?? {});
-        const key = `${c.CSE_NR}-${c.CSE_NAME}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const ring = f.geometry?.rings?.[0];
-        let lon: number | undefined, lat: number | undefined;
-        if (Array.isArray(ring) && ring.length) {
-          lon = ring.reduce((s, p) => s + p[0], 0) / ring.length;
-          lat = ring.reduce((s, p) => s + p[1], 0) / ring.length;
-        }
-        items.push({ ...c, lon, lat });
-      }
-      setScanResults(items);
-    } catch {
-      setScanError("Couldn't reach BLM's closed-claims service. That is not the same as \"no closed claims\" — try again.");
-    } finally {
-      setScanLoading(false);
-    }
-  }
+  const scanPanel = panel === "area" || panel === "producers";
+  const displayRows = scan.rows;
+  useEffect(() => {
+    scanSource.current.clear();
+    if (!scanPanel) return;
+    scanSource.current.addFeatures(displayRows.map((row, i) => {
+      const f = new Feature(new Point(fromLonLat([row.lon, row.lat])));
+      f.set("result", { row, origin: panel }); f.set("number", i + 1);
+      return f;
+    }));
+  }, [panel, scanPanel, displayRows]);
 
-  function toggle(key: keyof typeof active) {
-    const next = !active[key];
-    setActive(a => ({ ...a, [key]: next }));
-    overlays.current[key]?.setVisible(next);
-    if (key === "claims" || key === "closedClaims") {
-      claimIconLayers.current[key]?.setVisible(next);
-      claimIconsWanted.current[key] = next;
+  useEffect(() => {
+    drawer.current?.scrollTo(0, 0);
+  }, [panel, selectedId, clickedLocation]);
+
+  useEffect(() => {
+    const survey = vectors.current.getFeatures().filter(f => f.get("kind") === "stakeBox");
+    if (!surveyOpen) survey.forEach(f => vectors.current.removeFeature(f));
+  }, [surveyOpen]);
+
+  function toggle(key: LayerKey) {
+    const next = { ...active, [key]: !active[key] };
+    setActive(next);
+    overlays.current[key]?.setVisible(next[key]);
+    if (key === "claims" || key === "closedClaims" || key === "symbols") {
+      for (const kind of ["claims", "closedClaims"] as const) {
+        const on = next.symbols && next[kind];
+        claimIconLayers.current[kind]?.setVisible(on);
+        claimIconsWanted.current[kind] = on;
+      }
       refreshClaimIcons.current?.();
     }
   }
 
   function locate() {
     if (!map.current) return;
-    const geo = new Geolocation({ tracking: true, trackingOptions: { enableHighAccuracy: true }, projection: map.current.getView().getProjection() });
+    setNotice("Finding your position…");
+    const geo = new Geolocation({ tracking: true, trackingOptions: { enableHighAccuracy: true, timeout: 12000 }, projection: map.current.getView().getProjection() });
     geo.once("change:position", () => {
-      const pos = geo.getPosition(); if (!pos || !map.current) return;
+      const pos = geo.getPosition();
+      geo.setTracking(false); setNotice("");
+      if (!pos || !map.current) return;
       vectors.current.getFeatures().filter(f => f.get("kind") === "me").forEach(f => vectors.current.removeFeature(f));
       const me = new Feature(new Point(pos)); me.set("kind", "me"); vectors.current.addFeature(me);
-      map.current.getView().animate({ center: pos, zoom: 15.5, duration: 650 });
-      geo.setTracking(false);
+      map.current.getView().animate({ center: pos, zoom: 15.5, duration: 550 });
     });
-    geo.once("error", () => geo.setTracking(false));
+    geo.once("error", () => { geo.setTracking(false); setNotice("Location unavailable. Allow location access or search by coordinates."); });
+  }
+
+  function open(next: Panel, id = "") {
+    searchAbort.current?.abort(); setBusy(false);
+    if (next === "layers" || next === "tools") {
+      if (panel !== "layers" && panel !== "tools") returnPanel.current = panel;
+      if (panel === next) next = returnPanel.current;
+    }
+    if (panel === "site" && (next === "producers" || next === "area") && scan.data) {
+      const view = map.current?.getView();
+      view?.cancelAnimations();
+      view?.fit(transformExtent(scan.data.box, "EPSG:4326", "EPSG:3857"), { duration: 350 });
+    }
+    if (!["layers", "tools", "site", "cabin"].includes(next)) {
+      if (next !== "area" && next !== "producers") scan.stop();
+      inspectAbort.current?.abort(); inspectSeq.current++; stakeSeq.current++; stakeAbort.current?.abort();
+      window.clearTimeout(stakeTimer.current);
+      vectors.current.getFeatures().filter(f => f.get("kind") !== "me").forEach(f => vectors.current.removeFeature(f));
+      clearCabinSelection(); setSurveyOpen(false); setClickedLocation(null);
+      if (next === "saved" || next === "sale") setSelectedId(id);
+    }
+    setPanel(next); setFolded(false); setExpanded(false); setNotice("");
+    setPlaceResults([]); setSearchMessage("");
+  }
+
+  function fly(p: Target, origin: Back = "find", zoom = 15) {
+    scan.stop();
+    map.current?.getView().animate({ center: fromLonLat([p.lon, p.lat]), zoom, duration: 480 });
+    inspectRef.current?.(p, origin);
+  }
+  function start(mode: ScanMode) {
+    const box = viewBBox();
+    open(mode);
+    void scan.start(box, mode);
   }
 
   async function search(e: FormEvent) {
-    e.preventDefault(); if (!query.trim() || !map.current) return; setBusy(true); setNavTab("explore"); setSearchMessage(""); clearCabinSelection();
+    e.preventDefault();
+    const term = query.trim();
+    if (!term || !map.current) return;
+    searchAbort.current?.abort();
+    const controller = new AbortController();
+    searchAbort.current = controller;
+    setSearchMessage(""); setPlaceResults([]);
+    const coordsMatch = term.match(/^(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)$/);
+    if (coordsMatch) {
+      const lat = Number(coordsMatch[1]); const lon = Number(coordsMatch[2]);
+      if (lat >= 44.36 && lat <= 49 && lon >= -116.05 && lon <= -104.04) fly({ lon, lat, name: "Map point" });
+      else setSearchMessage("Enter Montana coordinates in latitude, longitude order.");
+      return;
+    }
+    const local: Place[] = HOTSPOTS.filter(h => h.label.toLowerCase().includes(term.toLowerCase())).map(h =>
+      ({ ...h, id: h.label, name: h.label, address: h.note, category: "Starting point" }));
+    if (active.cabins) local.push(...searchCabins(CABINS, term, 5).map(c => ({
+      id: "cabin-" + c.id, name: c.name, address: cabinSubtitle(c), lat: c.lat, lon: c.lon, category: "Rental", cabinId: c.id,
+    })));
+    setBusy(true);
+    const params = new URLSearchParams({ q: term, format: "jsonv2", limit: "6", countrycodes: "us", viewbox: "-116.05,49.0,-104.04,44.36", bounded: "1" });
+    const timer = window.setTimeout(() => controller.abort("timeout"), 12000);
     try {
-      const coords = query.match(/^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/);
-      if (coords) {
-        const lat = Number(coords[1]); const lon = Number(coords[2]);
-        if (lat >= 44 && lat <= 49.5 && lon >= -116.5 && lon <= -103.5) {
-          setDestination({ display_name: `${lat}, ${lon}`, lat: String(lat), lon: String(lon) });
-          setPlaceResults([]); setSelectedPlace(null); setParcelOpen(false); setClaimOpen(false);
-          map.current.getView().animate({ center: fromLonLat([lon, lat]), zoom: 15, duration: 700 });
-          return;
-        }
+      const res = await fetch("https://nominatim.openstreetmap.org/search?" + params, { signal: controller.signal });
+      if (!res.ok) throw new Error();
+      const data = await res.json() as Array<{ place_id: string; name?: string; display_name: string; lat: string; lon: string; type?: string }>;
+      if (controller.signal.aborted) return;
+      const results = [...local, ...data.map(r => ({
+        id: String(r.place_id), name: r.name || r.display_name.split(",")[0], address: r.display_name,
+        lat: Number(r.lat), lon: Number(r.lon), category: r.type || "Place",
+      }))];
+      setPlaceResults(results);
+      if (!results.length) setSearchMessage("No match. Try a town, creek or latitude, longitude.");
+    } catch {
+      if (!controller.signal.aborted || controller.signal.reason === "timeout") {
+        setPlaceResults(local); setSearchMessage("Place search unavailable. Try coordinates or a starting point.");
       }
-      const cabinResults: Place[] = searchCabins(CABINS, query, 5).map(c => ({
-        id: "cabin-" + c.id, name: c.name, address: cabinSubtitle(c), lat: c.lat, lon: c.lon, category: c.agency === "BLM" ? "BLM rental" : "Forest Service rental", cabinId: c.id,
-      }));
-      const p = new URLSearchParams({ q: query, format: "jsonv2", limit: "5", countrycodes: "us", viewbox: "-116.05,49.0,-104.04,44.36", bounded: "0" });
-      try {
-        const res = await fetch(`https://nominatim.openstreetmap.org/search?${p}`);
-        if (!res.ok) throw new Error("Search failed");
-        const data = await res.json() as Array<{ place_id: number | string; name?: string; display_name: string; lat: string; lon: string; type?: string; category?: string }>;
-        const results: Place[] = [...cabinResults, ...data.map(r => ({
-          id: String(r.place_id), name: r.name || r.display_name.split(",")[0], address: r.display_name,
-          lat: Number(r.lat), lon: Number(r.lon), category: r.type || r.category || "Place",
-        }))];
-        setPlaceResults(results); setSelectedPlace(null); setDestination(null);
-        setSearchMessage(results.length ? "" : "No match — try a town, creek, or lat, lon");
-      } catch {
-        setPlaceResults(cabinResults); setSearchMessage(cabinResults.length ? "" : "Search unavailable — try again");
-      }
-      setParcelOpen(false); setClaimOpen(false); clearCabinSelection();
-    } finally { setBusy(false); }
+    } finally { window.clearTimeout(timer); if (controller === searchAbort.current) setBusy(false); }
   }
 
   function choosePlace(place: Place) {
-    setNavTab("explore");
     if (place.cabinId != null) {
       const cabin = CABINS.find(c => c.id === place.cabinId);
-      if (cabin) { setPlaceResults([]); selectCabinRef.current?.(cabin); return; }
+      if (cabin) { selectCabinRef.current?.(cabin); return; }
     }
-    clearCabinSelection();
-    setSelectedPlace(place); setPlaceResults([]); 
-    setDestination({ display_name: `${place.name}, ${place.address}`, lon: String(place.lon), lat: String(place.lat) });
-    map.current?.getView().animate({ center: fromLonLat([place.lon, place.lat]), zoom: 16, duration: 700 });
+    fly({ name: place.name, lon: place.lon, lat: place.lat }, "find", ["city", "town", "village"].includes(place.category) ? 12 : 15);
   }
 
-  function openTab(tab: NavTab) {
-    setNavTab(tab); setLayers(false); setParcelOpen(false); setClaimOpen(false); setPlaceResults([]); setSearchMessage(""); clearCabinSelection();
+  const point = clickedLocation;
+  const existing = point && book.items.find(p => p.id === positionId(point.lon, point.lat));
+  const history = archived ?? point?.overlaps ?? (point?.historical ? [point.historical] : []);
+  const missingCase = archived && point?.historical && !archived.some(c => c.serial === point.historical?.serial);
+  const byName = point?.producer ? history.filter(c => namesMatch(point.producer!.name, c.name)) : [];
+  const oldCase = history.find(c => c.serial === selectedSerial) ??
+    (byName.length === 1 ? byName[0] : history.length === 1 ? history[0] : undefined);
+  const sameName = Boolean(oldCase && point?.producer && namesMatch(point.producer.name, oldCase.name));
+  const sample: Sample | null = point ? {
+    name: point.name, lon: point.lon, lat: point.lat, producer: point.producer,
+    historical: oldCase, sameName, overlaps: history, mappedActive: point.mappedActive, check: landCheck ?? undefined,
+  } : null;
+  const waitingHistory = Boolean(point?.producer || point?.historical) && !archived && !historyError;
+  const result = sample && landCheck ? findingFor(sample) : null;
+  const verdict = result?.level === "lead" && (missingCase || waitingHistory || (historyError && point?.historical))
+    ? { level: "review", title: waitingHistory ? "Checking history…" : "Verify case history", reason: "Confirm the closed record and current status in MLRS before proceeding." }
+    : result;
+  function savePoint() {
+    if (!point || !sample || !verdict || !landCheck) return;
+    const id = positionId(point.lon, point.lat);
+    const label = point.name === "Map point" ? oldCase?.name || (parcel?.CountyName ? parcel.CountyName + " · " : "") + coords(point) : point.name;
+    const item: Prospect = { id, label, type: "map point", lon: point.lon, lat: point.lat, ...existing,
+      lastCheck: landCheck.offlineSavedAt || landCheck.checkedAt, result: verdict.title,
+      source: { name: label, lon: point.lon, lat: point.lat, producer: point.producer ?? existing?.source?.producer, related: point.related ?? existing?.source?.related,
+        historical: oldCase ?? existing?.source?.historical, sameName, overlaps: history } };
+    if (book.update(item)) open("saved", id);
   }
-
-  function persistSaved(next: SavedLocation[]) {
-    setSavedLocations(next);
-    localStorage.setItem("openland-saved-locations", JSON.stringify(next));
+  function copyResearch() {
+    if (!sample) return;
+    const report = researchNotes(sample, parcel?.CountyName, parcel?.LegalDescriptionShort,
+      [...activeClaimsList, ...lapsedClaimsList].map(c => [c.CSE_DISP, c.CSE_NAME, c.CSE_NR].join(" · ")),
+      minerals?.records.map(m => m.name + " · " + m.distanceMiles + " mi · " + m.status + " · " + m.url).join("\n"));
+    if (!navigator.clipboard) { download("research-notes.txt", report); return; }
+    const seq = inspectSeq.current;
+    void navigator.clipboard.writeText(report).then(() => {
+      if (seq !== inspectSeq.current) return;
+      setCopiedDossier(true); window.setTimeout(() => setCopiedDossier(false), 2400);
+    }).catch(() => download("research-notes.txt", report));
   }
-
-  function saveLocation(label: string, type: SavedLocation["type"], lon: number, lat: number) {
-    const id = `${lon.toFixed(5)},${lat.toFixed(5)}`;
-    const item = { id, label, type, lon, lat };
-    persistSaved([item, ...savedLocations.filter(saved => saved.id !== id)].slice(0, 50));
-  }
-
-  function saveCurrentDestination() {
-    if (!destination) return;
-    saveLocation(selectedPlace?.name || destination.display_name.split(",").slice(0, 2).join(","), selectedPlace ? "place" : "map point", +destination.lon, +destination.lat);
-  }
-
-  function selectSaved(item: SavedLocation) {
-    setDestination({ display_name: item.label, lon: String(item.lon), lat: String(item.lat) });
-    setSelectedPlace(null);  setNavTab("explore");
-    map.current?.getView().animate({ center: fromLonLat([item.lon, item.lat]), zoom: 16, duration: 650 });
-  }
-
-  function clearMap() {
-    setDestination(null); setSelectedPlace(null); setNavTab("explore");
-  }
-
-  return <main className="shell">
-    <div ref={target} className="map" />
-
-    <svg width="0" height="0" style={{ position: "absolute" }}>
-      <defs>
-        {/* Knocks out bright interior fill (alpha -> 0) and keeps only border lines in Hot Pink (#ff00b7) */}
-        <filter id="pink-border-only" colorInterpolationFilters="sRGB">
-          <feColorMatrix type="matrix" values="
-            0 0 0 0 1.0
-            0 0 0 0 0.0
-            0 0 0 0 0.72
-            -1.6 -1.6 -1.6 3.9 0
-          " />
-        </filter>
-        {/* Knocks out bright interior fill (alpha -> 0) and keeps only border lines in Electric Cyan (#06b6d4) */}
-        <filter id="cyan-border-only" colorInterpolationFilters="sRGB">
-          <feColorMatrix type="matrix" values="
-            0 0 0 0 0.02
-            0 0 0 0 0.85
-            0 0 0 0 0.98
-            -1.6 -1.6 -1.6 3.9 0
-          " />
-        </filter>
-      </defs>
-    </svg>
-    <style>{`
-      .ol-active-claims canvas {
-        filter: url(#pink-border-only) drop-shadow(0 0 1.5px #ff00b7);
-      }
-      .panel.parcel { top: 118px !important; bottom: 88px !important; max-height: calc(100vh - 208px) !important; width: 355px !important; }
-      .ol-lapsed-claims canvas {
-        filter: url(#cyan-border-only) drop-shadow(0 0 2px #06b6d4);
-      }
-    `}</style>
-
-    {recentOpen && <RecentClosures
-      onClose={() => setRecentOpen(false)}
-      onGoTo={(lon, lat) => {
-        setRecentOpen(false);
-        map.current?.getView().animate({ center: fromLonLat([lon, lat]), zoom: 14, duration: 700 });
-        void inspectRef.current?.(lon, lat);
-      }}
-    />}
-
-    {scanOpen && (
-      <div style={{
-        position: "absolute", top: "112px", left: "14px", zIndex: 28, width: "330px", maxHeight: "65vh",
-        background: "rgba(15, 23, 42, 0.96)", backdropFilter: "blur(12px)", color: "#fff",
-        borderRadius: "14px", border: "1px solid #06b6d4", boxShadow: "0 20px 40px rgba(0,0,0,0.7)",
-        display: "flex", flexDirection: "column", overflow: "hidden", fontFamily: "system-ui, sans-serif"
-      }}>
-        <div style={{ padding: "10px 14px", background: "linear-gradient(90deg, #0e7490, #1e293b)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <strong style={{ fontSize: "12px", letterSpacing: "0.4px" }}>CLOSED BLM CLAIMS IN THIS VIEW ({scanResults.length})</strong>
-          <button onClick={() => setScanOpen(false)} style={{ background: "none", border: "none", color: "#fff", fontSize: "16px", cursor: "pointer" }}>×</button>
-        </div>
-        <div style={{ padding: "10px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "8px" }}>
-          {scanLoading && <div style={{ fontSize: "12px", color: "#94a3b8", padding: "12px" }}>Checking BLM&apos;s closed-claim records for this view…</div>}
-          {scanError && <div style={{ fontSize: "12px", color: "#fca5a5", padding: "12px" }}>{scanError}</div>}
-          {!scanLoading && !scanError && scanResults.length === 0 && (
-            <div style={{ fontSize: "12px", color: "#94a3b8", padding: "12px" }}>{"No closed claims in BLM's mapped records for this view. BLM's closed-claim map covers only a small set of recent closures, so this doesn't mean the ground is open."}</div>
-          )}
-          {scanResults.map((item, idx) => (
-            <div key={idx} onClick={() => {
-              if (item.lon && item.lat && map.current) {
-                setScanOpen(false);
-                map.current.getView().animate({ center: fromLonLat([item.lon, item.lat]), zoom: 14.2, duration: 600 });
-                inspectRef.current?.(item.lon, item.lat);
-              }
-            }} style={{
-              background: "rgba(255,255,255,0.06)", padding: "8px 10px", borderRadius: "8px",
-              borderLeft: "3px solid #06b6d4", cursor: "pointer"
-            }}>
-              <div style={{ fontWeight: 800, fontSize: "13px", color: "#38bdf8" }}>{item.CSE_NAME}</div>
-              <div style={{ fontSize: "11px", color: "#cbd5e1", marginTop: "2px" }}>
-                Serial: <b>{item.CSE_NR}</b> · {item.BLM_PROD} {item.RCRD_ACRS ? `· ${item.RCRD_ACRS} ac` : ""}
-              </div>
-              <div style={{ fontSize: "10px", color: "#fbbf24", marginTop: "3px" }}>➜ Tap to zoom here & inspect BLM status</div>
-            </div>
-          ))}
-        </div>
-      </div>
-    )}
-
-    {/* ===== TOP BUTTON STRIP: closed-claim tools + checked quick-jump spots (full width on phones, see globals.css) ===== */}
-    <div className="top-strip" style={{
-      position: "absolute",
-      top: "74px",
-      left: "14px",
-      right: "295px",
-      zIndex: 24,
-      display: "flex",
-      gap: "6px",
-      overflowX: "auto",
-      paddingBottom: "4px",
-      scrollbarWidth: "none"
-    }}>
-      <button
-        onClick={() => { setRecentOpen(true); setScanOpen(false); }}
-        style={{
-          background: "linear-gradient(135deg, #0e7490, #155e75)",
-          color: "#ffffff",
-          border: "1px solid #67e8f9",
-          borderRadius: "999px",
-          padding: "6px 14px",
-          fontSize: "11px",
-          fontWeight: 800,
-          whiteSpace: "nowrap",
-          cursor: "pointer",
-          boxShadow: "0 4px 14px rgba(6, 182, 212, 0.35)"
-        }}
-      >
-        🆕 Recently closed in Montana
-      </button>
-      <button
-        onClick={() => { setRecentOpen(false); void scanAreaForLapsedClaims(); }}
-        style={{
-          background: "linear-gradient(135deg, #06b6d4, #0284c7)",
-          color: "#ffffff",
-          border: "1px solid #67e8f9",
-          borderRadius: "999px",
-          padding: "6px 14px",
-          fontSize: "11px",
-          fontWeight: 800,
-          whiteSpace: "nowrap",
-          cursor: "pointer",
-          boxShadow: "0 4px 14px rgba(6, 182, 212, 0.5)"
-        }}
-      >
-        🔎 Scan view for closed claims
-      </button>
-      <button onClick={() => setAppMode(appMode === "beginner" ? "staker" : "beginner")} style={{ background: appMode === "beginner" ? "linear-gradient(135deg, #16a34a, #15803d)" : "linear-gradient(135deg, #eab308, #ca8a04)", color: appMode === "beginner" ? "#fff" : "#000", border: "1px solid #fff", borderRadius: "999px", padding: "6px 14px", fontSize: "11px", fontWeight: 900, whiteSpace: "nowrap", cursor: "pointer" }}>{appMode === "beginner" ? "🪣 Mode: Beginner Panning (Tap for Staker)" : "📐 Mode: Claim Staker & Flipper (Tap for Beginner)"}</button>
-      {HOTSPOTS.map(spot => (
-        <button
-          key={spot.label}
-          title={`${spot.note}. Public land with no active claim when checked ${HOTSPOTS_CHECKED}; tapping re-checks it live.`}
-          onClick={() => {
-            // Fly there and run the live land check: claims change, so the button never vouches for the spot by itself.
-            map.current?.getView().animate({ center: fromLonLat([spot.lon, spot.lat]), zoom: spot.zoom, duration: 750 });
-            void inspectRef.current?.(spot.lon, spot.lat);
-          }}
-          style={{
-            background: "rgba(15, 23, 42, 0.9)",
-            backdropFilter: "blur(10px)",
-            color: "#f8fafc",
-            border: "1px solid rgba(255,255,255,0.2)",
-            borderRadius: "999px",
-            padding: "6px 12px",
-            fontSize: "11px",
-            fontWeight: 700,
-            whiteSpace: "nowrap",
-            cursor: "pointer",
-            boxShadow: "0 4px 12px rgba(0,0,0,0.4)"
-          }}
-        >
-          {spot.label}
-        </button>
-      ))}
-    </div>
-
-
-    {/* ===== KID-PROOF FLOATING INTERACTIVE MAP KEY ===== */}
-    {!layers && <div className="map-key" style={{
-      position: "absolute",
-      top: "74px",
-      right: "14px",
-      zIndex: 25,
-      width: keyOpen ? "270px" : "130px",
-      background: "rgba(15, 23, 42, 0.94)",
-      backdropFilter: "blur(12px)",
-      color: "#ffffff",
-      borderRadius: "14px",
-      border: "1px solid rgba(255, 255, 255, 0.18)",
-      boxShadow: "0 20px 35px -5px rgba(0,0,0,0.6)",
-      fontFamily: "system-ui, -apple-system, sans-serif",
-      overflow: "hidden",
-      transition: "all 0.2s ease"
-    }}>
-      {/* Header bar */}
-      <div style={{
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        padding: "10px 14px",
-        background: "rgba(255, 255, 255, 0.08)",
-        borderBottom: keyOpen ? "1px solid rgba(255,255,255,0.12)" : "none",
-        cursor: "pointer"
-      }} onClick={() => setKeyOpen(!keyOpen)}>
-        <span style={{ fontWeight: 800, fontSize: "12px", letterSpacing: "0.5px", display: "flex", alignItems: "center", gap: "6px" }}>
-          🗺️ MAP KEY
-        </span>
-        <button style={{
-          background: "rgba(255,255,255,0.15)",
-          border: "none",
-          color: "#fff",
-          borderRadius: "6px",
-          padding: "2px 8px",
-          fontSize: "11px",
-          fontWeight: 700,
-          cursor: "pointer"
-        }}>
-          {keyOpen ? "Hide —" : "Show +"}
-        </button>
-      </div>
-
-      {keyOpen && (
-        <div className="map-key-body" style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: "12px", maxHeight: "calc(100dvh - 205px - env(safe-area-inset-bottom))", overflowY: "auto" }}>
-          
-          {/* SECTION 1: WHAT CAN I CLAIM? */}
-          <div>
-            <div style={{ fontSize: "10px", fontWeight: 800, color: "#94a3b8", letterSpacing: "1px", marginBottom: "8px" }}>
-              💎 CAN I STAKE A CLAIM HERE?
-            </div>
-            
-            <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-              {/* 0. Rentals: Forest Service + BLM cabins, lookouts, guard stations, bunkhouses */}
-              <label style={{ display: "flex", flexDirection: "column", gap: "6px", cursor: "pointer", background: "rgba(255,255,255,0.04)", padding: "6px 8px", borderRadius: "8px" }}>
-                <span style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", fontSize: "12px" }}>
-                  <span>
-                    <strong style={{ color: "#c4b5fd" }}>Rental cabins &amp; lookouts</strong>
-                    <small style={{ display: "block", color: "#94a3b8", fontSize: "10px" }}>Forest Service &amp; BLM · tap one for the rental link</small>
-                  </span>
-                  <input type="checkbox" checked={active.cabins} onChange={() => toggle("cabins")} style={{ accentColor: "#7c3aed", width: "16px", height: "16px", cursor: "pointer" }} />
-                </span>
-                <KeyIcons items={CABIN_KINDS.map(k => [RENTAL_ICON[k], KIND_LABEL[k]])} />
-              </label>
-
-              {/* 1. Open BLM Land */}
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer", background: "rgba(255,255,255,0.04)", padding: "6px 8px", borderRadius: "8px" }}>
-                <span style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12px" }}>
-                  <span style={{ width: "14px", height: "14px", background: "#f59e0b", borderRadius: "3px", border: "1px solid #fff", flexShrink: 0 }} />
-                  <span>
-                    <strong style={{ color: "#fbbf24" }}>Open BLM Land</strong>
-                    <small style={{ display: "block", color: "#94a3b8", fontSize: "10px" }}>Often open to claims — verify</small>
-                  </span>
-                </span>
-                <input type="checkbox" checked={active.public} onChange={() => toggle("public")} style={{ accentColor: "#f59e0b", width: "16px", height: "16px", cursor: "pointer" }} />
-              </label>
-
-              {/* 2. Active Claims */}
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer", background: "rgba(255,255,255,0.04)", padding: "6px 8px", borderRadius: "8px" }}>
-                <span style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12px" }}>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={CLAIM_ICON.active.placer} alt="" width={20} height={20} style={{ flexShrink: 0 }} />
-                  <span>
-                    <strong style={{ color: "#f472b6" }}>Already Taken</strong>
-                    <small style={{ display: "block", color: "#94a3b8", fontSize: "10px" }}>🛑 Pink areas &amp; circles — don&apos;t dig without permission</small>
-                  </span>
-                </span>
-                <input type="checkbox" checked={active.claims} onChange={() => toggle("claims")} style={{ accentColor: "#ff00b7", width: "16px", height: "16px", cursor: "pointer" }} />
-              </label>
-
-              {/* 3. Lapsed Claims */}
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer", background: "rgba(255,255,255,0.04)", padding: "6px 8px", borderRadius: "8px" }}>
-                <span style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12px" }}>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={CLAIM_ICON.closed.placer} alt="" width={20} height={20} style={{ flexShrink: 0 }} />
-                  <span>
-                    <strong style={{ color: "#38bdf8" }}>Closed Claims</strong>
-                    <small style={{ display: "block", color: "#94a3b8", fontSize: "10px" }}>Square icons, at any zoom. Research before restaking</small>
-                  </span>
-                </span>
-                <input type="checkbox" checked={active.closedClaims} onChange={() => toggle("closedClaims")} style={{ accentColor: "#06b6d4", width: "16px", height: "16px", cursor: "pointer" }} />
-              </label>
-              <div style={{ padding: "0 8px" }}>
-                <KeyIcons items={[[CLAIM_ICON.closed.placer, "Closed, no active claim on it"], [CLAIM_ICON.covered.placer, "Closed, active claim on it now"], [CLAIM_ICON.unchecked.placer, "Closed, not checked yet (zoom in)"], [RECENT_KEY_ICON, "Yellow ring: closed in the last 30 days"]]} />
-                <div style={{ height: "6px" }} />
-                <KeyIcons items={[[CLAIM_ICON.active.placer, "Placer claim"], [CLAIM_ICON.active.lode, "Lode claim"], [CLAIM_ICON.active.millsite, "Mill site"], [CLAIM_ICON.active.tunnel, "Tunnel site"]]} />
-                <small style={{ display: "block", color: "#94a3b8", fontSize: "9.5px", marginTop: "4px" }}>Active-claim icons show from zoom 11 in. A number = several claims; BLM often maps claims to the same survey square.</small>
-              </div>
-
-              {/* 4. Private Property */}
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer", background: "rgba(255,255,255,0.04)", padding: "6px 8px", borderRadius: "8px" }}>
-                <span style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12px" }}>
-                  <span style={{ width: "14px", height: "14px", background: "#ff8800", borderRadius: "3px", border: "1px solid #fff", flexShrink: 0 }} />
-                  <span>
-                    <strong style={{ color: "#fb923c" }}>Private Land</strong>
-                    <small style={{ display: "block", color: "#94a3b8", fontSize: "10px" }}>🏠 Houses & private yards</small>
-                  </span>
-                </span>
-                <input type="checkbox" checked={active.parcels} onChange={() => toggle("parcels")} style={{ accentColor: "#ff8800", width: "16px", height: "16px", cursor: "pointer" }} />
-              </label>
-            </div>
-          </div>
-
-          {/* SECTION 2: MAP FEATURES (TOUCH TO HIDE) */}
-          <div style={{ borderTop: "1px solid rgba(255,255,255,0.1)", paddingTop: "10px" }}>
-            <div style={{ fontSize: "10px", fontWeight: 800, color: "#94a3b8", letterSpacing: "1px", marginBottom: "8px" }}>
-              🏷️ MAP LABELS & ROADS
-            </div>
-
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer", background: "rgba(255,255,255,0.04)", padding: "5px 7px", borderRadius: "6px", fontSize: "11px" }}>
-                <span>🛣️ Roads</span>
-                <input type="checkbox" checked={active.roads} onChange={() => toggle("roads")} style={{ accentColor: "#ff9f43" }} />
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer", background: "rgba(255,255,255,0.04)", padding: "5px 7px", borderRadius: "6px", fontSize: "11px" }}>
-                <span>🚙 Legal FS roads</span>
-                <input type="checkbox" checked={active.mvum} onChange={() => toggle("mvum")} style={{ accentColor: "#a3e635" }} />
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer", background: "rgba(255,255,255,0.04)", padding: "5px 7px", borderRadius: "6px", fontSize: "11px" }}>
-                <span>🌊 Waters</span>
-                <input type="checkbox" checked={active.water} onChange={() => toggle("water")} style={{ accentColor: "#54a0ff" }} />
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer", background: "rgba(255,255,255,0.04)", padding: "5px 7px", borderRadius: "6px", fontSize: "11px" }}>
-                <span>⛰️ Peaks</span>
-                <input type="checkbox" checked={active.peaks} onChange={() => toggle("peaks")} style={{ accentColor: "#1dd1a1" }} />
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer", background: "rgba(255,255,255,0.04)", padding: "5px 7px", borderRadius: "6px", fontSize: "11px" }}>
-                <span>🏙️ Towns</span>
-                <input type="checkbox" checked={active.places} onChange={() => toggle("places")} style={{ accentColor: "#ffffff" }} />
-              </label>
-            </div>
-          </div>
-
-        </div>
-      )}
-    </div>
-    } {/* ===== END MAP KEY ===== */}
-
-    {/* eslint-disable-next-line @next/next/no-img-element */}
-    {base === "google" && <img src="https://www.gstatic.com/images/branding/productlogos/maps_2025/v1/192px.svg" alt="Google Maps" style={{ position: "absolute", left: "12px", bottom: "92px", height: "22px", zIndex: 6 }} />}
-
+  const closing = panel === "site" ? back : panel === "tools" || panel === "layers" ? returnPanel.current : "find";
+  const mapErrors = mapIssues.filter(v => v === "Topo" ? base === "topo" : v === "Active records" ? active.claims : v === "Closed records" ? active.closedClaims : active.public);
+  const mainTab = panel === "saved" || panel === "sale" ? panel : "find";
+  const mobileFull = expanded || panel === "sale" || panel === "saved";
+  const mapAlert = notice || (isOffline ? "Offline · Saved records only" : mapErrors.length ? "Layer unavailable · " + mapErrors.join(", ") : active.symbols ? claimIconNote : "");
+  const zoom = (by: number) => map.current?.getView().adjustZoom(by);
+  const isBusy = !landCheck;
+  const hasIssue = Boolean(landCheck?.failed.length || landCheck?.offlineSavedAt || historyError);
+  return <main className={"shell" + (folded ? " folded" : mobileFull ? " full-sheet" : "")}>
     <header>
-      <b className="logo">OL</b>
-      <form onSubmit={search}><span>⌕</span><input aria-label="Search" placeholder="Where to? Address, place or coordinates" value={query} onChange={e => setQuery(e.target.value)} /><button>{busy ? "…" : "Go"}</button></form>
-      <button className="icon" aria-label="Layers" onClick={() => { setNavTab("explore"); setLayers(v => !v); }}>▱</button>
+      <Wordmark/>
+      <nav aria-label="Primary">{(["find", "saved", "sale"] as const).map(tab =>
+        <button key={tab} aria-current={mainTab === tab ? "page" : undefined} onClick={() => open(tab, tab === "sale" ? selectedId : "")}>
+          <Icon name={tab}/>{tab === "find" ? "Find land" : titles[tab]}
+        </button>)}</nav>
+      <div className="extras">{(["layers", "tools"] as const).map(tab =>
+        <button key={tab} aria-label={tab === "layers" ? "Layers" : "Tools"} aria-pressed={panel === tab} onClick={() => open(tab)}>
+          <Icon name={tab}/><span>{tab === "layers" ? "Layers" : "Tools"}</span>
+        </button>)}</div>
     </header>
-    {claimIconNote && !isOffline && <div className="icon-note" role="status">{claimIconNote}</div>}
-    <div className="live"><i/> {isOffline ? "📴 OFFLINE · USING SAVED AREAS" : <>LIVE PUBLIC DATA · MONTANA · {base === "usgs" ? "USGS IMAGERY" : base === "topo" ? "USGS TOPO" : "GOOGLE MAPS"}</>}</div>
-    <div className="tools"><button aria-label="My location" onClick={locate}>⌾</button><button aria-label="Zoom in" onClick={() => map.current?.getView().adjustZoom(1)}>＋</button><button aria-label="Zoom out" onClick={() => map.current?.getView().adjustZoom(-1)}>−</button></div>
-
-    {layers && <aside className="panel layer-panel">
-      <div className="panel-title"><div><small>MAP DISPLAY</small><h2>Layers</h2></div><button onClick={() => setLayers(false)}>×</button></div>
-      <div className="bases">
-        <button className={base === "usgs" ? "selected sat" : "sat"} onClick={() => setBase("usgs")}><b>Satellite</b><span>USGS + 2025 NAIP</span></button>
-        <button className={base === "topo" ? "selected streets" : "streets"} onClick={() => setBase("topo")}><b>Topo</b><span>USGS contours</span></button>
-        {googleMaps && <button className={base === "google" ? "selected sat" : "sat"} onClick={() => setBase("google")}><b>Google</b><span>Satellite</span></button>}
-      </div>
-      <h3>MAP REFERENCE</h3>
-      <Layer color="#7c3aed" title="Rental cabins & lookouts" sub="Forest Service & BLM cabins, fire lookouts, guard stations & bunkhouses" on={active.cabins} click={() => toggle("cabins")} />
-      <Layer color="#ffffff" title="Cities & towns" sub="Towns, places & county labels" on={active.places} click={() => toggle("places")} />
-      <Layer color="#ff9f43" title="Roads & highways" sub="Interstates, highways & road numbers" on={active.roads} click={() => toggle("roads")} />
-      <Layer color="#54a0ff" title="Rivers, creeks & lakes" sub="Waterways, ditches & reservoirs" on={active.water} click={() => toggle("water")} />
-      <Layer color="#a3e635" title="Forest roads open to vehicles" sub="USFS Motor Vehicle Use Map — roads & trails legal to drive" on={active.mvum} click={() => toggle("mvum")} />
-      <Layer color="#1dd1a1" title="Peaks, mountains & gulches" sub="Summits, mountain ranges & canyons" on={active.peaks} click={() => toggle("peaks")} />
-      <h3>LAND INTELLIGENCE</h3>
-      <Layer color="#ff8800" title="Private Property" sub="Orange grid · Private land (not claimable)" on={active.parcels} click={() => toggle("parcels")} />
-      <Layer color="#f59e0b" title="Public Lands" sub="Yellow = BLM · Green = USFS · Blue = State (pale yellow = Reclamation, darker green = Fish & Wildlife)" on={active.public} click={() => toggle("public")} />
-      <Layer color="#06b6d4" title="Closed Claims" sub="Cyan areas & square icons · Closed in BLM records — research before restaking" on={active.closedClaims} click={() => toggle("closedClaims")} />
-      <Layer color="#ff00b7" title="Active Mining Claims" sub="Pink areas & round icons · Staked claims recorded with BLM" on={active.claims} click={() => toggle("claims")} />
-      <Layer color="#a855f7" title="Conservation Easements" sub="Purple areas · Protected land" on={active.easements} click={() => toggle("easements")} />
-      <div className="legend" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px", fontSize: "11px", marginTop: "12px", background: "rgba(0,0,0,0.3)", padding: "10px", borderRadius: "8px" }}>
-        <span><span style={{ display: "inline-block", width: "12px", height: "12px", background: "#f59e0b", borderRadius: "2px", marginRight: "6px" }}/><b>Yellow:</b> BLM</span>
-        <span><span style={{ display: "inline-block", width: "12px", height: "12px", background: "#06b6d4", borderRadius: "2px", marginRight: "6px" }}/><b>Cyan:</b> Lapsed Claims</span>
-        <span><span style={{ display: "inline-block", width: "12px", height: "12px", background: "#ff00b7", borderRadius: "2px", marginRight: "6px" }}/><b>Pink:</b> Active Claims</span>
-        <span><span style={{ display: "inline-block", width: "12px", height: "12px", background: "#38bdf8", borderRadius: "2px", marginRight: "6px" }}/><b>Blue:</b> State (No Staking)</span>
-        <span><span style={{ display: "inline-block", width: "12px", height: "12px", background: "#22c55e", borderRadius: "2px", marginRight: "6px" }}/><b>Green:</b> US Forest Service</span>
-        <span><span style={{ display: "inline-block", width: "12px", height: "12px", background: "#ff8800", borderRadius: "2px", marginRight: "6px" }}/><b>Orange:</b> Private Property</span>
-        <span><span style={{ display: "inline-block", width: "12px", height: "12px", background: "#a855f7", borderRadius: "2px", marginRight: "6px" }}/><b>Purple:</b> Easements</span>
-      </div>
-      <p className="warning">Reference data only—not a legal survey. Mining claims do not establish surface ownership or public access.</p>
-    </aside>}
-
-    {claimOpen && claim && <aside className="panel parcel claim-card">
-      <button className="close" onClick={() => setClaimOpen(false)}>×</button>
-      <small>ACTIVE FEDERAL MINING CLAIM · BLM MLRS</small>
-      <h2>{claim.CSE_NAME || "Unnamed mining claim"}</h2>
-      <p>{claim.BLM_PROD || "Mining claim"}<br/>Serial: {claim.CSE_NR || claim.LEG_CSE_NR || "Not listed"}</p>
-      <strong className="access claim-status">● {claim.CSE_DISP || "ACTIVE"}</strong>
-      <div className="facts">
-        <div><span>CLAIM ACRES</span><b>{claim.RCRD_ACRS?.toFixed(2) || "—"}</b></div>
-        <div><span>CLAIM TYPE</span><b>{claim.BLM_PROD || "—"}</b></div>
-        <div><span>BLM MAPPED TO</span><b>{claim.CSE_META?.split("|")[0] || "—"}</b></div>
-      </div>
-      {clickedLocation && <button className="panel-save" onClick={() => saveLocation(claim.CSE_NAME || "Selected mining claim", "claim", clickedLocation.lon, clickedLocation.lat)}>☆ Save claim</button>}
-      {clickedLocation && <button className="panel-route" onClick={() => openDirections(clickedLocation.lat, clickedLocation.lon)}>Directions in Google Maps ➜</button>}
-      <p className="record-note">BLM commonly maps claims to the affected PLSS quarter-section. Staked claim boundaries may differ from this display.</p>
-    </aside>}
-
-    {selectedCabin && !parcelOpen && !claimOpen && <aside className="panel parcel claim-card cabin-card">
-      <button className="close" onClick={() => { clearCabinSelection(); }}>×</button>
-      <small>{(KIND_LABEL[selectedCabin.kind] ?? selectedCabin.kind).toUpperCase()} · {selectedCabin.agency === "BLM" ? "BUREAU OF LAND MANAGEMENT" : "FOREST SERVICE"}</small>
-      <h2>{selectedCabin.name}</h2>
-      <p>{cabinSubtitle(selectedCabin)}</p>
-      {(selectedCabin.status === "closed" || selectedCabin.status === "temporarily closed") && <p style={{ background: "#78350f", color: "#fde68a", padding: "6px 10px", borderRadius: "8px", fontSize: "12px" }}>Listed as {selectedCabin.status} by the Forest Service — check before you go</p>}
-      {selectedCabin.bookUrl ? <>
-        <a href={selectedCabin.bookUrl} target="_blank" rel="noopener noreferrer" style={{ display: "block", textAlign: "center", background: "#7c3aed", color: "#fff", fontWeight: 800, padding: "12px", borderRadius: "10px", textDecoration: "none", margin: "8px 0" }}>Reserve on Recreation.gov ↗</a>
-        <p style={{ fontSize: "11px", color: "#94a3b8" }}>Rates, photos, availability and booking windows are on Recreation.gov.</p>
-      </> : <>
-        <p>No online booking link could be confirmed for this site.</p>
-        {selectedCabin.note && <p>{selectedCabin.note}</p>}
-        <p>Contact the {selectedCabin.forest.replace(/\bNF\b/g, "National Forest")} or call Recreation.gov at <a href={"tel:" + RESERVATION_PHONE.replace(/\D/g, "")} style={{ color: "#c4b5fd" }}>{RESERVATION_PHONE}</a>.</p>
-      </>}
-      <button className="panel-save" onClick={() => saveLocation(selectedCabin.name, "place", selectedCabin.lon, selectedCabin.lat)}>☆ Save</button>
-      <button className="panel-route" onClick={() => openDirections(selectedCabin.lat, selectedCabin.lon)}>Directions ➜</button>
-      <p className="record-note">Data: USDA Forest Service, BLM &amp; Recreation.gov, checked {(cabinData as unknown as CabinData).generatedAt}.</p>
-    </aside>}
-
-    {parcelOpen && <aside className="panel parcel">
-      <button className="close" onClick={() => setParcelOpen(false)}>×</button><small>{parcelMessage}</small>
-      {(() => {
-        const verdict = landCheck ? landVerdict(landCheck) : null;
-        const bg = verdict ? VERDICT_BG[verdict.tone] : "#334155";
-        const badge = verdict?.badge ?? "🔍 CHECKING CLAIMS & OWNERSHIP…";
-        const claimNames = (list: MiningClaim[]) => list.slice(0, 3).map(c => `${c.CSE_NAME} (${c.CSE_NR})`).join(", ");
-        const msg = verdict
-          ? [verdict.detail, activeClaimsList.length ? `Active: ${claimNames(activeClaimsList)}.` : "", lapsedClaimsList.length ? `Closed on file: ${claimNames(lapsedClaimsList)}.` : ""].filter(Boolean).join(" ")
-          : "Checking BLM claims and Montana land records…";
-        return (
-          <div style={{ background: bg, padding: "12px", borderRadius: "10px", marginTop: "8px", marginBottom: "10px", color: "#fff", border: "1px solid rgba(255,255,255,0.25)" }}>
-            <div style={{ fontWeight: 900, fontSize: "12px", letterSpacing: "0.4px", marginBottom: "4px" }}>{badge}</div>
-            <div style={{ fontSize: "12px", lineHeight: "1.4", opacity: 0.95 }}>{msg}</div>
-            {verdict?.tone === "unknown" && clickedLocation && (
-              <button onClick={() => inspectRef.current?.(clickedLocation.lon, clickedLocation.lat)} style={{ marginTop: "8px", width: "100%", background: "rgba(0,0,0,0.35)", color: "#fff", border: "1px solid rgba(255,255,255,0.3)", borderRadius: "6px", padding: "6px 10px", fontSize: "11px", fontWeight: 700, cursor: "pointer" }}>↻ Re-check this spot</button>
-            )}
-            {clickedLocation && (
-              <button onClick={() => {
-                const text = [
-                  "=== MONTANA PROSPECTOR TARGET DOSSIER ===",
-                  `GPS: ${clickedLocation.lat.toFixed(5)}, ${clickedLocation.lon.toFixed(5)} (https://www.google.com/maps?q=${clickedLocation.lat},${clickedLocation.lon})`,
-                  `Verdict: ${badge}`,
-                  `Summary: ${msg}`,
-                  `Surface Owner: ${parcel?.OwnerName || "Unknown"} (${parcel?.GISAcres?.toFixed(1) || "—"} acres, ${parcel?.CountyName || "—"} County)`,
-                  `Legal: ${parcel?.LegalDescriptionShort || "—"}`,
-                  `Active Claims (${activeClaimsList.length}): ${activeClaimsList.map(c => `${c.CSE_NAME} [#${c.CSE_NR || c.LEG_CSE_NR}, ${c.RCRD_ACRS || "?"} ac]`).join("; ") || "NONE"}`,
-                  `Lapsed/Closed Claims (${lapsedClaimsList.length}): ${lapsedClaimsList.slice(0, 8).map(c => `${c.CSE_NAME} [#${c.CSE_NR || c.LEG_CSE_NR}, ${c.RCRD_ACRS || "?"} ac]`).join("; ") || "NONE"}`,
-                  `USGS Nearby Minerals (10mi): ${minerals?.commodities?.join(", ") || "None listed"} (${minerals?.reportedProductionCount || 0} past producers)`
-                ].join("\n");
-                navigator.clipboard.writeText(text);
-                setCopiedDossier(true);
-                setTimeout(() => setCopiedDossier(false), 3000);
-              }} style={{ marginTop: "8px", width: "100%", background: "rgba(0,0,0,0.35)", color: "#fff", border: "1px solid rgba(255,255,255,0.3)", borderRadius: "6px", padding: "6px 10px", fontSize: "11px", fontWeight: 700, cursor: "pointer" }}>
-                {copiedDossier ? "✅ Copied Target Dossier to Clipboard!" : "📋 Copy Prospector Target Dossier"}
-              </button>
-            )}
-            {clickedLocation && (
-              <div style={{ marginTop: "8px", background: "rgba(30, 27, 75, 0.85)", padding: "9px", borderRadius: "8px", border: "1px solid #818cf8" }}>
-                <div style={{ display: "flex", gap: "6px" }}>
-                  <button onClick={runAiGeologist} style={{ flex: 1, background: "linear-gradient(135deg, #6366f1, #4f46e5)", color: "#fff", border: "1px solid #a5b4fc", borderRadius: "6px", padding: "7px 10px", fontSize: "11px", fontWeight: 900, cursor: "pointer" }}>
-                    {aiLoading ? "🧭 Checking the creek's upstream drainage…" : "🧭 Upstream gold check (+ AI photo read with key)"}
-                  </button>
-                  <button onClick={() => setKeyBoxOpen(!keyBoxOpen)} title="Set Gemini API Key" style={{ background: "rgba(255,255,255,0.1)", border: "1px solid #818cf8", color: "#fff", borderRadius: "6px", padding: "0 8px", cursor: "pointer" }}>🔑</button>
-                </div>
-                {keyBoxOpen && (
-                  <div style={{ marginTop: "6px", display: "flex", gap: "4px" }}>
-                    <input type="password" placeholder="Paste Gemini Key (AIza...)" value={geminiKey} onChange={e => { setGeminiKey(e.target.value); localStorage.setItem("openland-gemini-key", e.target.value); }} style={{ flex: 1, background: "#0f172a", color: "#fff", border: "1px solid #818cf8", borderRadius: "4px", padding: "5px", fontSize: "11px" }} />
-                    <button onClick={runAiGeologist} style={{ background: "#22c55e", color: "#000", border: "none", borderRadius: "4px", padding: "5px 8px", fontSize: "11px", fontWeight: 800, cursor: "pointer" }}>Go</button>
-                  </div>
-                )}
-                {aiReport && <div style={{ marginTop: "8px", fontSize: "11px", lineHeight: "1.45", color: "#e0e7ff", whiteSpace: "pre-wrap", maxHeight: "240px", overflowY: "auto", background: "rgba(0,0,0,0.4)", padding: "8px", borderRadius: "6px" }}>{aiReport}{"\n\n— Evidence from USGS records and, if shown, an AI description of the photo. Not a legal opinion or an assay."}</div>}
-              </div>
-            )}
-            {digSpots.length > 0 && (
-              <div style={{ marginTop: "8px", background: "rgba(20, 83, 45, 0.85)", padding: "9px", borderRadius: "8px", border: "1px solid #4ade80" }}>
-                <div style={{ fontSize: "10px", fontWeight: 900, color: "#86efac", marginBottom: "4px" }}>
-                  🟢 CREEK-BEND CANDIDATES (USGS STREAM LINES — A MAP GUESS, NOT A GOLD GUARANTEE)
-                </div>
-                <div style={{ fontSize: "10px", color: "#dcfce7", marginBottom: "6px" }}>
-                  Each spot gets its own land check. Only dig where it says likely open, and look for claim posts first.
-                </div>
-                {digSpots.map((s, i) => (
-                  <div key={`${s.lat},${s.lon}`} onClick={() => map.current?.getView().animate({ center: fromLonLat([s.lon, s.lat]), zoom: 17.2, duration: 600 })} style={{ background: "rgba(0,0,0,0.35)", padding: "6px 8px", borderRadius: "6px", marginTop: "4px", cursor: "pointer", borderLeft: "3px solid #22c55e" }}>
-                    <div style={{ fontWeight: 800, fontSize: "11px", color: "#4ade80" }}>🪣 Spot #{i + 1}: {s.name}, ~{Math.round(s.turnDeg)}° bend (tap to zoom)</div>
-                    <div style={{ fontSize: "10px", color: "#f1f5f9", marginTop: "2px" }}>Water slows on the inside of a bend, so gold can drop out on the inside gravel bar. Here the inside bank is the {s.insideSide} side. Try the upstream end of that bar, down to clay or bedrock.</div>
-                    <div style={{ fontSize: "10px", fontWeight: 800, marginTop: "3px", color: !s.verdict ? "#fde68a" : s.verdict.panning === "likely" ? "#86efac" : "#fca5a5" }}>{s.verdict ? s.verdict.short : "Checking land status…"}</div>
-                    <div style={{ fontSize: "9px", color: "#fde047", fontFamily: "monospace", marginTop: "2px" }}>GPS (mapped channel line): {s.lat.toFixed(5)}, {s.lon.toFixed(5)}</div>
-                  </div>
-                ))}
-              </div>
-            )}
-            {clickedLocation && (
-              <button onClick={() => {
-                const center = stakeCenter ?? clickedLocation;
-                redrawStakeBox(center, stakeAngle, claimKind);
-                map.current?.getView().animate({ center: fromLonLat([center.lon, center.lat]), zoom: 15.8, duration: 600 });
-              }} style={{ marginTop: "6px", width: "100%", background: "linear-gradient(135deg, #eab308, #ca8a04)", color: "#0f172a", border: "1px solid #fef08a", borderRadius: "6px", padding: "7px 10px", fontSize: "11px", fontWeight: 900, cursor: "pointer" }}>
-                📐 Draw 20-acre claim box & check its corners
-              </button>
-            )}
-            {minerals && minerals.records.length > 0 && <div style={{ marginTop: "8px", background: "rgba(15,23,42,0.7)", padding: "8px", borderRadius: "8px", border: "1px solid #f97316" }}><div style={{ fontSize: "10px", fontWeight: 800, color: "#fdba74", marginBottom: "4px" }}>🟠 NEARBY USGS MINES (TAP 🎯 TO SNAP TO SHAFT):</div>{minerals.records.slice(0, 4).map(r => <button key={r.id} onClick={() => { if (r.lon && r.lat) { map.current?.getView().animate({ center: fromLonLat([r.lon, r.lat]), zoom: 15.8, duration: 600 }); inspectRef.current?.(r.lon, r.lat); } }} style={{ width: "100%", marginTop: "4px", background: "rgba(249,115,22,0.22)", border: "1px solid #f97316", color: "#fff", borderRadius: "5px", padding: "5px 8px", fontSize: "11px", fontWeight: 700, cursor: "pointer", display: "flex", justifyContent: "space-between" }}><span>🎯 {r.name} ({r.commodities.slice(0, 2).join(", ") || r.status})</span><span>{r.distanceMiles < 0.1 ? "HERE!" : r.distanceMiles.toFixed(1) + " mi"}</span></button>)}</div>}
-            {stakeCenter && stakeCorners.length > 0 && (
-              <div style={{ marginTop: "8px", background: "rgba(0,0,0,0.45)", padding: "8px", borderRadius: "6px", fontSize: "10px", fontFamily: "monospace", border: "1px solid #facc15" }}>
-                <div style={{ color: "#facc15", fontWeight: 800, marginBottom: "6px", display: "flex", justifyContent: "space-between", gap: "6px" }}>
-                  <span>📐 {stakeSnap ? `Placer snapped: ${stakeSnap.description} (≈${stakeSnap.acres.toFixed(2)} ac)` : `${CLAIM_SHAPES[claimKind].label} · ${stakeAngle}°`}</span>
-                  {!stakeSnap && <span style={{ display: "flex", gap: "3px" }}>{NUDGES.map(([label, eastFt, northFt]) => <button key={label} title="Move the box 100 ft" onClick={() => redrawStakeBox(offsetByFeet(stakeCenter, eastFt, northFt), stakeAngle, claimKind)} style={{ background: "#334155", border: "1px solid #facc15", borderRadius: "4px", padding: "1px 5px", cursor: "pointer", fontSize: "10px" }}>{label}</button>)}</span>}
-                </div>
-                <div style={{ display: "flex", gap: "4px", marginBottom: "6px" }}>
-                  {(["placer", "lode"] as const).map(kind => <button key={kind} onClick={() => redrawStakeBox(stakeCenter, stakeSnap ? 0 : stakeAngle, kind)} style={{ flex: 1, background: claimKind === kind ? "#facc15" : "#334155", color: claimKind === kind ? "#0f172a" : "#fff", border: "1px solid #facc15", borderRadius: "4px", padding: "3px", cursor: "pointer", fontSize: "10px", fontWeight: 800 }}>{kind === "placer" ? "Placer (loose gravel)" : "Lode (vein in rock)"}</button>)}
-                </div>
-                {claimKind === "placer" && (
-                  <div style={{ marginBottom: "6px", fontFamily: "system-ui, sans-serif", color: "#e2e8f0", background: "rgba(250,204,21,0.08)", padding: "6px", borderRadius: "4px" }}>
-                    {stakeSnap ? (
-                      <>Snapped to the BLM survey grid. Verify the description on the official BLM plat. <button onClick={() => redrawStakeBox(stakeCenter, 0, "placer")} style={{ marginLeft: "4px", background: "#334155", color: "#fff", border: "1px solid #facc15", borderRadius: "4px", padding: "1px 6px", cursor: "pointer", fontSize: "10px" }}>Unsnap (free box)</button></>
-                    ) : surveyStatus === "loading" ? "Looking up the BLM survey grid…"
-                      : surveyStatus === "error" ? "Couldn't reach BLM's survey grid. Draw the box again to retry."
-                      : surveyStatus === "none" ? "No BLM survey unit found here. The land may be unsurveyed, where a metes-and-bounds placer (free box) is allowed."
-                      : surveyStatus === "found" && surveyUnit?.kind === "aliquot" ? (
-                        <>
-                          <div>BLM survey unit here: <b>{surveyUnit.label}</b>{surveyUnit.acres ? ` (${surveyUnit.acres} ac)` : ""}. On surveyed land a placer should follow this grid (43 CFR 3832.12). Snap a 20-acre placer to:</div>
-                          <div style={{ display: "flex", gap: "4px", marginTop: "4px" }}>{(["N", "S", "E", "W"] as const).map(half => <button key={half} onClick={() => snapToHalf(half)} style={{ flex: 1, background: "#facc15", color: "#0f172a", border: "none", borderRadius: "4px", padding: "3px", cursor: "pointer", fontSize: "10px", fontWeight: 900 }}>{HALF_LABEL[half]}</button>)}</div>
-                        </>
-                      )
-                      : surveyStatus === "found" && surveyUnit ? `BLM survey unit here: ${surveyUnit.label}${surveyUnit.acres ? ` (${surveyUnit.acres} ac)` : ""}. Irregular unit: follow its lines on the official BLM plat. Snapping isn't available here.`
-                      : null}
-                  </div>
-                )}
-                {!stakeSnap && <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "4px" }}><span>Rotate:</span><input type="range" min={0} max={180} step={5} value={stakeAngle} onChange={e => redrawStakeBox(stakeCenter, +e.target.value, claimKind)} style={{ flex: 1, accentColor: "#facc15" }} /></div>}
-                {claimKind === "lode" && <div style={{ color: "#cbd5e1", marginBottom: "6px", fontFamily: "system-ui, sans-serif" }}>Lode claims run up to 1,500 ft along the vein and up to 300 ft each side of it.</div>}
-                {stakeCorners.map((c, i) => <div key={i}>Corner {stakeSnap || stakeAngle === 0 ? ["NW", "NE", "SE", "SW"][i] : i + 1}: {c[1].toFixed(6)}, {c[0].toFixed(6)}</div>)}
-                <div style={{ marginTop: "6px", fontFamily: "system-ui, sans-serif" }}>{stakeChecks
-                  ? stakeChecks.map(p => <div key={p.label} style={{ color: p.verdict.staking === "likely" ? "#86efac" : "#fca5a5" }}>{p.label}: {p.verdict.short}</div>)
-                  : <div style={{ color: "#fde68a" }}>Checking land status at the centre and 4 corners…</div>}</div>
-                <button disabled={!stakeChecks} onClick={copyStakePacket} style={{ marginTop: "6px", width: "100%", background: stakeChecks ? "linear-gradient(135deg, #eab308, #ca8a04)" : "#475569", color: "#0f172a", border: "1px solid #fef08a", borderRadius: "6px", padding: "6px 10px", fontSize: "11px", fontWeight: 900, cursor: stakeChecks ? "pointer" : "wait" }}>{stakeCopied ? "✅ Copied staking checklist" : "📋 Copy staking checklist"}</button>
-              </div>
-            )}
+    <section className="map-frame" aria-label="Montana claim research map">
+      <div ref={target} className="map" tabIndex={0} aria-label="Pan and zoom the map, or use search to check a location" />
+      <style>{".ol-active-claims canvas{filter:url(#active-tint)!important}.ol-lapsed-claims canvas{filter:url(#closed-tint)!important}"}</style>
+      <svg width="0" height="0" aria-hidden="true" className="filters"><defs>
+        <filter id="active-tint" colorInterpolationFilters="sRGB"><feColorMatrix type="matrix" values="0 0 0 0 .85  0 0 0 0 .20  0 0 0 0 .29  0 0 0 1 0"/></filter>
+        <filter id="closed-tint" colorInterpolationFilters="sRGB"><feColorMatrix type="matrix" values="0 0 0 0 .02  0 0 0 0 .61  0 0 0 0 .88  0 0 0 1 0"/></filter>
+      </defs></svg>
+      {mapAlert && <div className="map-notice" role="status">{mapAlert}</div>}
+      <div className="controls"><div>
+        <button aria-label="Zoom in" onClick={() => zoom(1)}><Icon name="plus"/></button>
+        <button aria-label="Zoom out" onClick={() => zoom(-1)}><Icon name="minus"/></button>
+      </div><button aria-label="My location" onClick={locate}><Icon name="locate"/></button></div>
+      {(active.claims || active.public || active.closedClaims) && <button className="map-key" aria-label="Map key and layers" onClick={() => open("layers")}>
+        {active.claims && <span><i className="pink"/>Active records</span>}
+        {active.closedClaims && <span><i className="blue"/>Closed records</span>}
+        {active.public && <><span><i className="gold"/>BLM</span><span><i className="green"/>National forest</span></>}
+      </button>}
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      {base === "google" && <img className="google-logo" src="https://www.gstatic.com/images/branding/productlogos/maps_2025/v1/192px.svg" alt="Google Maps"/>}
+    </section>
+    <div className="rail">
+      <button className="grip" aria-label={folded ? "Show panel" : mobileFull ? "Show map" : "Expand panel"} onClick={() => {
+        if (folded) setFolded(false);
+        else if (panel === "saved" || panel === "sale") setFolded(true);
+        else setExpanded(!expanded);
+      }} onTouchStart={e => { touch.current = e.touches[0].clientY; }} onTouchEnd={e => {
+        const dy = e.changedTouches[0].clientY - (touch.current ?? e.changedTouches[0].clientY);
+        if (dy > 24) { if (expanded) setExpanded(false); else setFolded(true); }
+        if (dy < -24) { setExpanded(!folded); setFolded(false); }
+        touch.current = null;
+      }}><span/>{folded && titles[panel]}</button>
+      <aside ref={drawer} aria-label={titles[panel]}>
+        <div className="heading">
+          <h1>{titles[panel]}</h1>
+          {panel !== "find" && <button className="close" aria-label="Close panel" onClick={() => open(closing, closing === "saved" ? selectedId : "")}><Icon name="close"/></button>}
+          {panel === "find" && <button className="hide-panel" aria-label="Show full map" onClick={() => setFolded(true)}><Icon name="minus" size={18}/></button>}
+        </div>
+        {book.error && <p className="warn" role="alert">{book.error}</p>}
+        {panel === "find" && <>
+          <p className="intro">Find potential mining sites in Montana, check old claims and prepare your claim for sale.</p>
+          <form className="search" onSubmit={search}>
+            <Icon name="find"/><input type="search" aria-label="Place or coordinates" placeholder="Place or coordinates" value={query} onChange={e => setQuery(e.target.value)}/>
+            <button disabled={busy} aria-label="Search" type="submit">{busy ? "…" : query.trim() ? "Go" : <Icon name="next" size={19}/>}</button>
+          </form>
+          {(searchMessage || placeResults.length > 0) && <div className="search-results">
+            {searchMessage && <p role="status">{searchMessage}</p>}
+            {placeResults.map(place => <button key={place.id} className="row" onClick={() => choosePlace(place)}><span><b>{place.name}</b><small>{place.address}</small></span><Icon name="next" size={17}/></button>)}
+            <p className="fine">© OpenStreetMap contributors · Nominatim</p>
+            <button className="text-link" onClick={() => { setPlaceResults([]); setSearchMessage(""); }}>Clear results</button>
+          </div>}
+          <button className="primary hero-action" onClick={() => start("area")}><Icon name="scan" size={28}/>Scan map area</button>
+          <p className="hint">Or tap a point on the map to check it.</p>
+          <div className="quick-links">
+            <button className="row" onClick={() => start("producers")}><Icon name="pick" size={24}/><span>Past producers</span><Icon name="next" size={17}/></button>
+            <button className="row" onClick={() => open("recent")}><Icon name="recent"/><span>Recent closures</span><Icon name="next" size={17}/></button>
+            <button className="row" onClick={() => open("saved")}><Icon name="saved"/><span>Saved prospects</span><Icon name="next" size={17}/></button>
           </div>
-        );
-      })()}
-      {parcel ? <><h2>{parcel.OwnerName || "Owner not listed"}</h2><p>{parcel.AddressLine1 || "No situs address"}<br/>{parcel.CityStateZip}</p>
-        <strong className="access">● {parcel.PropAccess || "ACCESS STATUS NOT RECORDED"}</strong>
-        <div className="facts"><div><span>ACRES</span><b>{parcel.GISAcres?.toFixed(2) || "—"}</b></div><div><span>LAND TYPE</span><b>{parcel.PropType || "—"}</b></div><div><span>ASSESSED</span><b>{money(parcel.TotalValue)}</b></div><div><span>COUNTY</span><b>{parcel.CountyName || "—"}</b></div></div>
-        <section className="mineral-intel">
-          <div className="mineral-heading"><div><small>MINERAL INTELLIGENCE · USGS</small><b>What is documented nearby</b></div>{minerals && <span>{minerals.radiusMiles} mi</span>}</div>
-          {mineralsLoading && <div className="mineral-loading"><i/><i/></div>}
-          {mineralsError && <p className="mineral-empty">{mineralsError}</p>}
-          {minerals && minerals.records.length === 0 && <p className="mineral-empty">No USGS MRDS mineral occurrence or production record was found within {minerals.radiusMiles} miles.</p>}
-          {minerals && minerals.records.length > 0 && <>
-            <div className="mineral-summary">
-              <span className={minerals.reportedProductionCount ? "documented" : "quiet"}><b>{minerals.reportedProductionCount}</b> reported production</span>
-              <span className={minerals.leadCount ? "potential" : "quiet"}><b>{minerals.leadCount}</b> occurrence / prospect</span>
+          <h2>Starting points</h2>
+          {HOTSPOTS.map((spot, i) => <button key={spot.label} title={spot.note} className="row spot" onClick={() => fly({ ...spot, name: spot.label }, "find", spot.zoom)}>
+            <Icon name="pin"/><span><b>{spot.label.split(" (")[0]}</b><small>{["Boulder Creek", "Near Virginia City", "Near Elliston", "Near Hauser Lake"][i]}</small></span><Icon name="next" size={17}/>
+          </button>)}
+          <p className="fine footer-note">Closed records are leads only. Verify mineral rights and land status before staking.</p>
+          <svg className="contours" viewBox="0 0 400 88" fill="none" aria-hidden="true">
+            {Array.from({ length: 11 }, (_, i) => <path key={i} transform={"translate(0 " + i * 7 + ")"} d="M-7 47C30 49 29 19 65 24S114 -7 150 34 200 51 230 42 283 42 306 19 339 27 374 7 407 17 422 10"/>)}
+          </svg>
+        </>}
+        {scanPanel && <ScanResults scan={scan} repeat={() => start(panel)} onPick={row => fly(row, panel)}/>}
+        {panel === "recent" && <RecentClosures onGoTo={e => fly({ name: e.name, lon: e.lon, lat: e.lat, mappedActive: e.covered || e.reversed,
+          historical: e.reversed ? undefined : { name: e.name, serial: e.id, product: e.type, lon: e.lon, lat: e.lat } }, "recent")}/>}
+        {(panel === "saved" || panel === "sale") && <ProspectBook book={book} sale={panel === "sale"} selectedId={selectedId} select={setSelectedId}
+          prepare={id => open("sale", id)} find={() => open("find")} inspect={p => fly(p.source ?? { lon: p.lon, lat: p.lat, name: p.label }, "saved")}/>}
+
+        {panel === "layers" && <div className="stack">
+          <div className="segments">
+            <button aria-pressed={base === "topo"} onClick={() => setBase("topo")}>Topo</button>
+            <button aria-pressed={base === "usgs"} onClick={() => setBase("usgs")}>Satellite</button>
+            {googleMaps && <button aria-pressed={base === "google"} onClick={() => setBase("google")}>Google</button>}
+          </div>
+          <p className="fine">Layers affect display only. Every land check still looks for current cases, ownership and restrictions.</p>
+          <div>{(Object.keys(defaultLayers) as LayerKey[]).map(key => <div key={key}>
+            {key === "roads" && <h3>Field reference</h3>}
+            <button className="row switch-row" role="switch" aria-checked={active[key]} onClick={() => toggle(key)}>
+              <span><b>{layerNames[key][0]}</b><small>{layerNames[key][1]}</small></span>
+              <i className="switch"/>
+            </button>
+          </div>)}</div>
+          {active.symbols && <p>Active symbols appear from zoom 11. Blue squares show a closed case, gray indicates overlap, outlines indicate an incomplete check. Yellow rings mark recent closures.</p>}
+          <p className="fine">BLM blocks approximate claim locations. Use the recorded location certificate to confirm boundaries.</p>
+        </div>}
+        {panel === "tools" && <div className="stack">
+          <button className="secondary" onClick={() => { open("find"); locate(); }}><Icon name="locate"/>My location</button>
+          <button className="secondary" onClick={() => { open("find"); map.current?.getView().animate({ center: fromLonLat([-112.109, 46.642]), zoom: 11.75, duration: 500 }); }}>Return to Helena</button>
+          {point && <button className="secondary" onClick={() => openDirections(point.lat, point.lon)}>Directions to selected point</button>}
+          <OfflineAreas getViewBBox={viewBBox} onGoTo={bbox => {
+            open("find"); map.current?.getView().fit(transformExtent(bbox, "EPSG:4326", "EPSG:3857"), { duration: 500, padding: [30, 30, 30, 30] });
+          }}/>
+          <details><summary>Data sources &amp; limits</summary>
+            <p>USGS topography, imagery, hydrography and MRDS mineral reports. Montana State Library cadastral and NAIP imagery. BLM MLRS cases, cadastral survey units and withdrawals. USFS wilderness and motor routes.</p>
+            <p>Historical mine locations and claim blocks are approximate. Some cases have no mapped geometry. Recent filings, temporary closures and access restrictions may be missing.</p>
+            <a href={ARCHIVE} target="_blank" rel="noreferrer">BLM closed case layer</a>
+          </details>
+          <ReferenceLinks/>
+        </div>}
+        {panel === "cabin" && selectedCabin && <div className="stack">
+          <h2>{selectedCabin.name}</h2><p>{KIND_LABEL[selectedCabin.kind]} · {cabinSubtitle(selectedCabin)}</p>
+          {selectedCabin.status && <p>{selectedCabin.status}</p>}
+          {selectedCabin.bookUrl ? <a href={selectedCabin.bookUrl} target="_blank" rel="noreferrer">Reserve on Recreation.gov</a> :
+            <p>{selectedCabin.note} <a href={"tel:" + RESERVATION_PHONE.replace(/\D/g, "")}>{RESERVATION_PHONE}</a></p>}
+          <button className="secondary" onClick={() => openDirections(selectedCabin.lat, selectedCabin.lon)}>Directions</button>
+          <button className="secondary" onClick={() => {
+            const { lon, lat, name } = selectedCabin; const id = positionId(lon, lat);
+            if (book.items.some(p => p.id === id) || book.update({ lon, lat, id, type: "place", label: name })) open("saved", id);
+          }}>Save place</button>
+        </div>}
+        {panel === "site" && point && <div className="stack" key={positionId(point.lon, point.lat)}>
+          {back !== "find" && <button className="text-link" onClick={() => open(back, selectedId)}><Icon name="back" size={17}/>{titles[back]}</button>}
+          <div><h2>{point.name}</h2><p className="coordinates">{coords(point)} {parcel?.CountyName && " · " + parcel.CountyName}</p></div>
+          {verdict && landCheck ? <>
+            <section className={"verdict " + verdict.level} role="status">
+              <h2>{verdict.title}</h2><p>{verdict.reason}</p>
+              {landCheck.offlineSavedAt && <p>Offline copy · {landCheck.offlineSavedAt.slice(0, 10)}</p>}
+              <small>{parcelMessage}</small>
+            </section>
+            <div className="actions">
+              <button className="primary" disabled={!book.ready || waitingHistory} onClick={savePoint}><Icon name="saved"/>{existing ? "Update prospect" : "Save prospect"}</button>
+              <button className="secondary" onClick={() => fly(point, back, map.current?.getView().getZoom() ?? 15)}>{hasIssue ? "Retry" : "Recheck"}</button>
             </div>
-            {minerals.commodities.length > 0 && <div className="mineral-chips">{minerals.commodities.map(name => <span key={name}>{name}</span>)}</div>}
-            <div className="mineral-records">{minerals.records.slice(0, 3).map(record => <a key={record.id} href={record.url} target="_blank" rel="noreferrer">
-              <span><b>{record.name}</b><small>{record.commodities.join(" · ") || "Commodity not specified"}</small></span>
-              <em>{record.distanceMiles < .1 ? "at/adjacent" : `${record.distanceMiles.toFixed(1)} mi`}<small>{record.status}</small></em>
-            </a>)}</div>
+          </> : <p className="pending" role="status">{parcelMessage}</p>}
+          {point.producer && <section className="evidence">
+            <h3>Past production</h3>
+            <p>{point.producer.name}{point.producer.codes && " · " + mineralNames(point.producer.codes)}</p>
+            <a href={mrdsLink(point.producer.id)} target="_blank" rel="noreferrer">USGS past producer · {point.producer.id}</a>
+            <p><a href={usgsRecord(point.producer.id)} target="_blank" rel="noreferrer">View USGS database entry</a></p>
+            {history.length > 0 && <p>{history.length} closed {history.length === 1 ? "record shares" : "records share"} this mapped block. Check the original production report against the location certificate.</p>}
+            {sameName && <p>Mine and claim names match.</p>}
+            {point.related?.map(q => <button className="row" key={q.id} onClick={() => fly({
+              name: q.name, lon: q.lon, lat: q.lat, producer: q,
+              related: [point.producer!, ...point.related!.filter(r => r.id !== q.id)],
+            }, back)}><span>Check another USGS point<small>{q.id} · {coords(q)}</small></span><Icon name="next" size={16}/></button>)}
+          </section>}
+          {waitingHistory && <p className="pending">Cross-checking closed records…</p>}
+          {missingCase && <p className="warn">The archive did not confirm {point.historical?.serial} at this exact point. Check MLRS for the latest case status.</p>}
+          {history.length > 1 && <label>Closed claim to research
+            <select value={oldCase?.serial || ""} onChange={e => setSelectedSerial(e.target.value)}>
+              <option value="" disabled>Select a historical record</option>
+              {history.map(c => <option key={c.serial} value={c.serial}>{c.name} · {c.serial}</option>)}
+            </select>
+          </label>}
+          {history.length === 1 && oldCase && <p>Closed record · {oldCase.name} · {oldCase.serial}</p>}
+          {historyError && <p className="warn">Historical lookup unavailable. Recheck archived cases in MLRS.</p>}
+          {landCheck && <>
+            <dl className="facts">
+              <div><dt>Surface</dt><dd>{landCheck.ownerName}</dd></div>
+              <div><dt>Active records · 25 m</dt><dd>{landCheck.activeClaims ?? "Unknown"}</dd></div>
+              <div><dt>Mapped closures</dt><dd>{landCheck.closures?.length ?? "Unknown"}</dd></div>
+              <div><dt>Restrictions to verify</dt><dd>{landCheck.cautions.length || (landCheck.closures ? "0" : "Unknown")}</dd></div>
+            </dl>
+            {landCheck.cautions.map(c => <p key={c} className="warn">{c}</p>)}
+            {landCheck.closures?.map(c => <p key={c} className="danger">{c}</p>)}
+            {landCheck.failed.length > 0 && <p className="fine warn">Missing · {landCheck.failed.join(", ")}</p>}
+            {activeClaimsList.length > 0 && <details open><summary>Active and pending records ({activeClaimsList.length})</summary>
+              {activeClaimsList.map((c,i) => <div className="record" key={i}><b>{c.CSE_NAME}</b><small>{c.CSE_NR} · {c.CSE_DISP} · {c.BLM_PROD}{c.RCRD_ACRS ? " · " + c.RCRD_ACRS + " ac" : ""}</small></div>)}
+            </details>}
+            <details><summary>Closed claim history {archived && "(" + history.length + ")"}</summary>
+              {!archived && !historyError && <p>Checking the BLM archive…</p>}
+              {history.map((c,i) => <div className="record" key={i}><b>{c.name}</b><small>{c.serial} · {c.product}{c.year && " · located " + c.year}</small>{c.flag && <p className="warn">{c.flag}</p>}</div>)}
+              {lapsedClaimsList.filter(c => !history.some(h => h.serial === c.CSE_NR)).map((c,i) => <div className="record" key={i}><b>{c.CSE_NAME}</b><small>{c.CSE_NR} · within 25 m</small></div>)}
+              {archived && !history.length && !lapsedClaimsList.length && <p>No closed case in the returned records.</p>}
+              <p className="fine">A closed case can overlap newer rights. Search older unmapped filings in <a href={MLRS} target="_blank" rel="noreferrer">MLRS</a> and county records.</p>
+            </details>
+            <p className="fine">BLM often maps whole survey blocks. New claims can take up to 90 days to reach BLM. Check mineral title, the official plat, county records and ground markers.</p>
+            <button className="secondary" onClick={() => start("producers")}><Icon name="pick"/>Past producers in this view</button>
+            <details><summary>Parcel &amp; access</summary>
+              <p>{parcel?.OwnerName || "Owner not listed"}<br/>{parcel?.AddressLine1} {parcel?.CityStateZip}</p>
+              <p>{parcel?.PropType} · {parcel?.GISAcres?.toFixed(2) || "Unknown"} acres</p>
+              <p>{parcel?.PropAccess || "Access unverified"} · Parcel {parcel?.PARCELID || "unknown"}</p>
+              <p>{parcel?.LegalDescriptionShort}</p>
+              <button className="secondary" onClick={() => openDirections(point.lat, point.lon)}>Directions in Google Maps</button>
+            </details>
           </>}
-          <p className="mineral-note">A nearby occurrence or old production record is evidence—not proof of minerals beneath this exact parcel. MRDS locations and operating status can be dated; field verification, mineral rights, and permits are separate.</p>
-        </section>
-        {clickedLocation && <button className="panel-save" onClick={() => saveLocation(parcel.AddressLine1 || parcel.OwnerName || "Selected parcel", "parcel", clickedLocation.lon, clickedLocation.lat)}>☆ Save parcel</button>}
-        {clickedLocation && <button className="panel-route" onClick={() => openDirections(clickedLocation.lat, clickedLocation.lon)}>Directions in Google Maps ➜</button>}
-        <details><summary>Legal record</summary><p>{parcel.LegalDescriptionShort}<br/>Parcel ID: {parcel.PARCELID}</p></details>
-      </> : <div className="loading"><i/><i/><i/></div>}
-    </aside>}
-
-    {(placeResults.length > 0 || searchMessage) && !parcelOpen && !claimOpen && <section className="panel place-results">
-      <div className="results-title"><div><small>OPENSTREETMAP SEARCH</small><h2>Choose a result</h2></div><button onClick={() => { setPlaceResults([]); setSearchMessage(""); }}>×</button></div>
-      <p style={{ margin: "4px 14px", fontSize: "10px", color: "#94a3b8" }}>Search © OpenStreetMap contributors (Nominatim)</p>
-      {searchMessage && <p style={{ margin: "8px 14px", fontSize: "12px" }}>{searchMessage}</p>}
-      <div className="results-list">{placeResults.map(place => <button key={place.id} onClick={() => choosePlace(place)}>
-        <span><b>{place.name}{place.cabinId != null && <i style={{ display: "inline-block", fontStyle: "normal", flex: "none", marginLeft: "6px", background: "#7c3aed", color: "#fff", fontSize: "9px", fontWeight: 800, padding: "1px 5px", borderRadius: "4px", verticalAlign: "middle" }}>RENTAL</i>}</b><small>{place.category} · {place.address}</small></span>
-        <em>›</em>
-      </button>)}</div>
-    </section>}
-
-    {navTab === "explore" && destination && !selectedCabin && !parcelOpen && !claimOpen && placeResults.length === 0 && <section className="panel destination">
-      <div><small>{selectedPlace ? "PLACE" : "DESTINATION"}</small><h2>{selectedPlace?.name || destination.display_name.split(",").slice(0,2).join(",")}</h2>
-        {selectedPlace && <p>{selectedPlace.category}</p>}
-      </div>
-      <div className="destination-buttons"><button className="save-destination" aria-label="Clear destination" onClick={clearMap} title="Close">×</button><button className="save-destination" aria-label="Save destination" onClick={saveCurrentDestination}>☆</button><button onClick={() => openDirections(+destination.lat, +destination.lon)}>Directions in Google Maps ➜</button></div>
-    </section>}
-    {navTab === "explore" && !destination && !selectedCabin && !parcelOpen && !claimOpen && placeResults.length === 0 && !searchMessage && <div className="panel hint"><b>◎</b><span><strong>Tap the map</strong><small>Owners, public land and active mining claims</small></span></div>}
-
-    {navTab !== "explore" && <section className="panel nav-sheet">
-      <div className="nav-sheet-title"><div><small>OPENLAND</small><h2>{navTab === "routes" ? "Routes" : navTab === "saved" ? "Saved places" : "More"}</h2></div><button onClick={() => openTab("explore")}>×</button></div>
-      {navTab === "routes" && <div className="tab-content">
-        {destination ? <>
-          <div className="current-destination"><span>DESTINATION</span><b>{selectedPlace?.name || destination.display_name.split(",").slice(0, 2).join(",")}</b><small>Opens turn-by-turn directions in Google Maps</small></div>
-          <div className="sheet-actions"><button onClick={() => openDirections(+destination.lat, +destination.lon)}>Directions in Google Maps ➜</button><button className="secondary" onClick={saveCurrentDestination}>☆ Save</button></div>
-        </> : <div className="tab-empty"><b>Choose a destination first</b><p>Search for a place or tap any parcel or active mining claim, then choose “Directions in Google Maps.”</p><button onClick={() => openTab("explore")}>Explore map</button></div>}
-      </div>}
-      {navTab === "saved" && <div className="tab-content">
-        {destination && <button className="save-current" onClick={saveCurrentDestination}>☆ Save current destination</button>}
-        {savedLocations.length ? <><button className="save-current" style={{ marginBottom: "8px", background: "#0e7490", color: "#fff" }} onClick={() => {
-          const csv = ["Label,Type,Latitude,Longitude,GoogleMapsURL", ...savedLocations.map(s => [s.label.replace(/,/g, " "), s.type, s.lat, s.lon, "https://www.google.com/maps?q=" + s.lat + "," + s.lon].join(","))].join("\n");
-          const blob = new Blob([csv], { type: "text/csv" });
-          const a = document.createElement("a");
-          a.href = URL.createObjectURL(blob);
-          a.download = "montana-prospector-targets.csv";
-          a.click();
-        }}>📥 Export Saved Targets (CSV Spreadsheet)</button><div className="saved-list">{savedLocations.map(item => <div key={item.id}><button onClick={() => selectSaved(item)}><span><b>{item.label}</b><small>{item.type} · {item.lat.toFixed(4)}, {item.lon.toFixed(4)}</small></span><em>›</em></button><button aria-label={`Remove ${item.label}`} className="remove-saved" onClick={() => persistSaved(savedLocations.filter(saved => saved.id !== item.id))}>×</button></div>)}</div></>
-        : <div className="tab-empty"><b>No saved locations yet</b><p>Use the ☆ button on a parcel, claim, place, or destination. Saved items stay on this phone.</p><button onClick={() => openTab("explore")}>Find a place</button></div>}
-      </div>}
-      {navTab === "more" && <div className="tab-content">
-        <div className="quick-grid"><button onClick={() => { openTab("explore"); locate(); }}><b>⌾</b><span>My location</span></button><button onClick={() => { openTab("explore"); setLayers(true); }}><b>▱</b><span>Map layers</span></button><button onClick={() => { setBase(base === "usgs" ? "topo" : base === "topo" && googleMaps ? "google" : "usgs"); openTab("explore"); }}><b>◫</b><span>{base === "usgs" ? "Topo map" : base === "topo" && googleMaps ? "Google satellite" : "USGS satellite"}</span></button><button onClick={clearMap}><b>⌫</b><span>Clear destination</span></button></div>
-        <OfflineAreas
-          getViewBBox={viewBBox}
-          onGoTo={bbox => map.current?.getView().fit(transformExtent(bbox, "EPSG:4326", "EPSG:3857"), { duration: 600, padding: [40, 40, 40, 40] })}
-        />
-        <div className="about-card"><small>DATA SOURCES</small><p>USGS The National Map (imagery, topo, hydrography, transportation, GNIS names, 3DEP elevation, NLDI stream network, mineral records), 2025 Montana NAIP, Montana State Library cadastral data, BLM MLRS claims and withdrawals, USFS wilderness and Motor Vehicle Use Map. Google satellite is optional.</p></div>
-        <div className="about-card"><small>IPHONE APP</small><p>In Safari, tap Share, then <b>Add to Home Screen</b> to keep OpenLand beside your other navigation apps.</p></div>
-      </div>}
-    </section>}
-
-
-    <nav aria-label="Primary"><button className={navTab === "explore" ? "active" : ""} onClick={() => openTab("explore")}>⌖<small>Explore</small></button><button className={navTab === "routes" ? "active" : ""} onClick={() => openTab("routes")}>↗<small>Routes</small></button><button className={navTab === "saved" ? "active" : ""} onClick={() => openTab("saved")}>☆<small>Saved</small></button><button className={navTab === "more" ? "active" : ""} onClick={() => openTab("more")}>☰<small>More</small></button></nav>
+          <details><summary>Nearby mineral reports {minerals && "(" + minerals.records.length + ")"}</summary>
+            {mineralsLoading && <p>Loading mineral reports…</p>}
+            {mineralsError && <p>{mineralsError}</p>}
+            {minerals && <><p>Up to eight nearby USGS reports within 10 miles. Nearby production alone cannot establish a discovery here.</p>
+              {minerals.records.length === 0 && <p>No nearby reports returned.</p>}
+              {minerals.records.map(r => <a className="record" key={r.id} href={r.url} target="_blank" rel="noreferrer"><b>{r.name}</b>
+                <small>{r.distanceMiles} mi · {r.status} · {r.commodities.join(", ")}</small></a>)}</>}
+            <button className="secondary" disabled={aiLoading} onClick={runAiGeologist}>{aiLoading ? "Checking upstream…" : "Check upstream gold evidence"}</button>
+            <button className="text-link" onClick={() => setKeyBoxOpen(v => !v)}>Optional AI analysis</button>
+            {keyBoxOpen && <label>Gemini key for this session<input type="password" autoComplete="off" value={geminiKey} onChange={e => setGeminiKey(e.target.value)}/></label>}
+            {aiReport && <p className="report">{aiReport}</p>}
+            <button className="secondary" onClick={() => {
+              const seq = inspectSeq.current, signal = inspectAbort.current?.signal;
+              if (signal) void findDigSpots(point.lon, point.lat, signal, () => seq === inspectSeq.current);
+            }}>Find nearby stream bends</button>
+            {bendsStatus && <p>{bendsStatus}</p>}
+            {digSpots.map(p => <button key={coords(p)} className="row" onClick={() => fly(p, back, 17)}><span><b>{p.name} · {Math.round(p.turnDeg)}°</b>
+              <small>Inside bend {p.insideSide} · {p.verdict?.short || "Checking"}</small></span><Icon name="next"/></button>)}
+          </details>
+          {!isBusy && <button className="secondary" onClick={copyResearch}><Icon name="copy"/>{copiedDossier ? "Research notes copied" : "Copy research notes"}</button>}
+          <button className="secondary" disabled={isBusy} onClick={() => {
+            if (surveyOpen) { setSurveyOpen(false); stakeSeq.current++; stakeAbort.current?.abort(); return; }
+            setSurveyOpen(true); setExpanded(false);
+            const center = stakeCenter ?? point;
+            redrawStakeBox(center, stakeAngle, claimKind);
+            map.current?.getView().animate({ center: fromLonLat([center.lon, center.lat]), zoom: 15.8, duration: 500 });
+          }}><Icon name="box"/>{surveyOpen ? "Hide claim outline" : "Plan a claim outline"}</button>
+          {surveyOpen && stakeCenter && <div className="stack planner">
+            <h3>Draft outline</h3>
+            <div className="segments">{(["placer", "lode"] as const).map(k => <button key={k} aria-pressed={claimKind === k} onClick={() => redrawStakeBox(stakeCenter, stakeAngle, k)}>{k === "placer" ? "Placer" : "Lode"}</button>)}</div>
+            <p>{stakeSnap ? stakeSnap.description + " · " + stakeSnap.acres.toFixed(2) + " acres" : CLAIM_SHAPES[claimKind].label}</p>
+            {stakeSnap && <button className="secondary" onClick={() => redrawStakeBox(stakeCenter, 0, "placer")}>Unsnap from survey grid</button>}
+            {!stakeSnap && <>
+              <label>Rotation · {stakeAngle}°<input type="range" min={0} max={180} step={1} value={stakeAngle} onChange={e => redrawStakeBox(stakeCenter, +e.target.value, claimKind)}/></label>
+              <p>Move 100 feet</p>
+              <div className="segments">{NUDGES.map(([label, x, y]) => <button key={label} onClick={() => redrawStakeBox(offsetByFeet(stakeCenter, x, y), stakeAngle, claimKind)}>{label}</button>)}</div>
+              {claimKind === "placer" && (surveyStatus === "found" && surveyUnit ? <>
+                <p>BLM survey unit · {surveyUnit.label}</p>
+                {surveyUnit.kind === "aliquot" && surveyUnit.ring.length >= 4 && <><p>Snap to a half</p><div className="segments">
+                  {(["N", "S", "E", "W"] as const).map(h => <button key={h} onClick={() => snapToHalf(h)}>{HALF_LABEL[h]}</button>)}
+                </div></>}
+              </> : <p>{surveyStatus === "loading" ? "Checking the BLM survey grid…" : "No verified survey unit. Confirm the official plat."}</p>)}
+            </>}
+            {stakeSnap && stakeSnap.acres > 20 && <p className="warn">This unit exceeds 20 acres. Review individual placer limits.</p>}
+            <p className="fine">Approximate planning geometry. The outline checks mapped cases, withdrawals and wilderness. Surface ownership is sampled at five points.</p>
+            {footprint === null ? <p>Checking the full outline…</p> : footprint.length ? footprint.map(m => <p className="warn" key={m}>{m}</p>) : <p>No conflict found in the three outline layers.</p>}
+            {stakeChecks ? stakeChecks.map(p => <p key={p.label} className={p.verdict.staking === "likely" ? "fine" : "fine warn"}>{p.label} · {p.verdict.short.split(" — ")[0]}</p>) : <p>Checking center and corners…</p>}
+            <details><summary>Draft coordinates</summary>{stakeCorners.map(([x,y], i) => <p key={i}>Corner {i + 1} · {y.toFixed(6)}, {x.toFixed(6)}</p>)}</details>
+            <button className="primary" disabled={!stakeChecks || !footprint} onClick={copyStakePacket}>{stakeCopied ? "Copied" : "Copy staking checklist"}</button>
+          </div>}
+          <ReferenceLinks/>
+        </div>}
+      </aside>
+    </div>
   </main>;
 }
 
@@ -1494,18 +1247,3 @@ async function createGoogleTileSession(key: string) {
   if (!data.session) throw new Error("Google tile session missing");
   return data.session;
 }
-
-/** A row of small map icons with labels, for the map key. */
-function KeyIcons({ items }: { items: Array<[string, string]> }) {
-  return <span style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "4px 8px" }}>
-    {items.map(([src, label]) => <span key={label} style={{ display: "flex", alignItems: "center", gap: "5px", fontSize: "10px", color: "#cbd5e1" }}>
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img src={src} alt="" width={18} height={18} style={{ flexShrink: 0 }} />{label}
-    </span>)}
-  </span>;
-}
-
-function Layer({ color, title, sub, on, click }: { color: string; title: string; sub: string; on: boolean; click: () => void }) {
-  return <button className="layer" onClick={click}><i style={{background: color}}/><span><b>{title}</b><small>{sub}</small></span><em className={on ? "switch on" : "switch"}><u/></em></button>;
-}
-
