@@ -224,3 +224,22 @@ dd {text-align: right; font-weight: 600}
   .controls > div {display: flex}
   .controls button + button {border: 0}
 }
+
+/* Claim alerts panel and the new-alerts count on its link */
+.claim-alerts .alerts-name{width:100%;margin:8px 0 6px;padding:10px;border:1px solid #ffffff26;border-radius:10px;background:#0b171c;color:#fff;font:inherit;font-size:12px}
+.claim-alerts .alerts-signin{display:block;margin:8px 0;text-align:center;text-decoration:none}
+.claim-alerts .alerts-warn{padding:8px 10px;border-radius:8px;background:#3b2f12;color:#fde68a!important}
+.claim-alerts .save-current{width:100%}
+.claim-alerts .alerts-new{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:8px 0;padding:10px 12px;border-radius:10px;background:#123227;color:#d1fae5}
+.claim-alerts .alerts-new button{flex-shrink:0;padding:7px 10px;border:1px solid #6ee7b780;border-radius:8px;background:none;color:var(--gold);font:inherit;font-size:12px;font-weight:800}
+.claim-alerts .alerts-changes{margin:0 0 6px 10px;padding:0;list-style:none}
+.claim-alerts .alerts-changes li{margin:4px 0}
+.claim-alerts .alerts-changes button{width:100%;display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid #ffffff1a;border-radius:10px;background:#0b171c;color:#fff;text-align:left;font:inherit}
+.claim-alerts .alerts-changes span{min-width:0;display:flex;flex-direction:column}
+.claim-alerts .alerts-changes span b{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.claim-alerts .alerts-changes small{color:#9fb0b6;font-size:11px;font-weight:600;letter-spacing:0;overflow-wrap:anywhere}
+.claim-alerts .alerts-kind{flex-shrink:0;padding:3px 7px;border-radius:6px;font-style:normal;font-size:10px;font-weight:900;background:#3b1d1d;color:#fecaca}
+.claim-alerts .alerts-kind.new{background:#1e293b;color:#bfdbfe}
+.claim-alerts .alerts-kind.reopened{background:#3b2f12;color:#fde68a}
+.claim-alerts .alerts-more{color:#9fb0b6;font-size:12px}
+.count-badge{flex-shrink:0;min-width:20px;height:18px;padding:0 5px;border-radius:9px;background:#f43f5e;color:#fff;font-style:normal;font-size:10px;font-weight:900;line-height:18px;text-align:center}

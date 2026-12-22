@@ -150,6 +150,16 @@ npm run data:claim-watch
 
 Start it by hand: Actions tab, **Montana claim watch**, **Run workflow**. GitHub turns scheduled workflows off after 60 days without repository activity; if the panel says the check has stopped, re-enable it on the same page.
 
+## Claim Alerts
+
+Signed-in visitors (Sign in with ChatGPT, provided by Sites) can watch up to 10 Montana map areas (5,000 sq mi or less each) in **Claim alerts** (a link in the Find panel, under Recent closures). The app compares the nightly claim-change list it already loads (see Montana Claim Watch above) with each area and lists the changes inside it, from the day the area was saved, that the person hasn't marked seen: claims closed, new claims filed, closures BLM reversed. That link shows how many are new. Tapping a change opens it on the map and runs the land check. Nothing is emailed, so no domain, email service or secrets are needed.
+
+Saved areas and "seen" marks are stored in the Site's D1 database under the person's ChatGPT email, so they follow them to other devices. Seen marks older than 200 days are deleted.
+
+Code: `db/schema.ts` and `drizzle/` (D1 tables), `app/lib/alerts*.ts`, `app/api/watches/`, `app/components/ClaimAlerts.tsx`. Deploying creates the D1 database (`"d1": "DB"` in `.openai/hosting.json`) and applies `drizzle/`; until then the card says alerts aren't set up.
+
+Local testing: `npm run build`, then apply the migration with `npx wrangler d1 migrations apply site-creator-d1 --local --config dist/server/wrangler.json --persist-to .wrangler/state` and `npm start`. Requests count as signed in when they carry the `oai-authenticated-user-email` header, which Sites sets after Sign in with ChatGPT.
+
 ## Quick-Jump Spots
 
 The **Starting points** in Find land come from the hotspots module. Each opens a fresh land check. Run the following command to recheck the starting points.

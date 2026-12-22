@@ -12,6 +12,7 @@ const paths = {
   recent: "M3 11a9 9 0 1 1 2 7M2 5l1 6 5-2M12 7v5l3 2",
   next: "m9 5 7 7-7 7", back: "m15 5-7 7 7 7", check: "m4 12 5 5L20 6",
   download: "M12 2v13M6 9l6 6 6-6M3 16v5h18v-5",
+  bell: "M6 9a6 6 0 1 1 12 0c0 6 3 8 3 8H3s3-2 3-8ZM10 21a2 2 0 0 0 4 0",
   copy: "M8 8h12v13H8ZM4 16H3V3h12v1", box: "M3 3h18v18H3ZM8 3v4m4-4v2m4-2v4M3 8h4m-4 4h2m-2 4h4",
 };
 

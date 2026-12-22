@@ -28,6 +28,7 @@ import {
 } from "./lib/land-status";
 import { checkLandSmart, loadAllAreas, offlineFlowlines, type BBox } from "./lib/offline";
 import OfflineAreas from "./components/OfflineAreas";
+import ClaimAlerts, { useClaimAlerts, type ChangesState } from "./components/ClaimAlerts";
 import RecentClosures from "./components/RecentClosures";
 import { loadClaimChanges, recentClosureIds } from "./lib/claim-changes";
 import { HOTSPOTS } from "./lib/hotspots";
@@ -71,9 +72,9 @@ type MineralIntel = {
   radiusMiles: number; records: MineralRecord[]; commodities: string[];
   reportedProductionCount: number; leadCount: number; source: string; sourceUrl: string;
 };
-type Panel = "find" | "area" | "producers" | "recent" | "site" | "saved" | "sale" | "layers" | "tools" | "cabin";
+type Panel = "find" | "area" | "producers" | "recent" | "alerts" | "site" | "saved" | "sale" | "layers" | "tools" | "cabin";
 const titles: Record<Panel, string> = {
-  find: "Find mining claims", area: "Map scan", producers: "Past producers", recent: "Recent closures",
+  find: "Find mining claims", area: "Map scan", producers: "Past producers", recent: "Recent closures", alerts: "Claim alerts",
   site: "Land check", saved: "My prospects", sale: "Sale prep", layers: "Map layers", tools: "Field tools", cabin: "Field lodging",
 };
 const defaultLayers = { public: true, claims: true, closedClaims: false, symbols: false, parcels: false, easements: false,
@@ -93,7 +94,7 @@ const layerNames: Record<keyof typeof defaultLayers, [string, string]> = {
   cabins: ["Cabins & lookouts", "Forest Service and BLM rentals"],
 };
 type LayerKey = keyof typeof defaultLayers;
-type Back = "find" | "area" | "producers" | "recent" | "saved";
+type Back = "find" | "area" | "producers" | "recent" | "alerts" | "saved";
 
 /** Open turn-by-turn directions in Google Maps (Maps URLs need no API key). */
 function openDirections(lat: number, lon: number) {
@@ -169,6 +170,9 @@ export default function Home() {
   const [parcel, setParcel] = useState<Parcel | null>(null);
   const [selectedCabin, setSelectedCabin] = useState<Cabin | null>(null);
   const [claimIconNote, setClaimIconNote] = useState("");
+  // The nightly claim-change list, shared by the recent-closure rings and claim alerts.
+  const [claimChanges, setClaimChanges] = useState<ChangesState>(null);
+  const alerts = useClaimAlerts(claimChanges);
   const [parcelMessage, setParcelMessage] = useState("");
   const [activeClaimsList, setActiveClaimsList] = useState<MiningClaim[]>([]);
   const [lapsedClaimsList, setLapsedClaimsList] = useState<MiningClaim[]>([]);
@@ -710,13 +714,14 @@ export default function Home() {
     refreshClaimIcons.current = loadIcons;
     // Ring claims the nightly watch saw close recently. Only a highlight: if the list can't load, icons show as usual.
     void loadClaimChanges().then(changes => {
+      setClaimChanges(changes);
       recentClosedIds.current = recentClosureIds(changes);
       closedClaimSource.current.getFeatures().forEach(f => {
         const m = f.get("marker") as ClaimMarker;
         f.set("marker", { ...m, recent: recentClosedIds.current.has(m.id) });
       });
       closedClaimSource.current.changed();
-    }).catch(() => undefined);
+    }).catch(() => setClaimChanges("error"));
     void (async () => {
       try {
         const config = await (await fetch("/api/google/config")).json() as { enabled?: boolean; key?: string };
@@ -1054,6 +1059,9 @@ export default function Home() {
           <div className="quick-links">
             <button className="row" onClick={() => start("producers")}><Icon name="pick" size={24}/><span>Past producers</span><Icon name="next" size={17}/></button>
             <button className="row" onClick={() => open("recent")}><Icon name="recent"/><span>Recent closures</span><Icon name="next" size={17}/></button>
+            <button className="row" aria-label={alerts.newCount ? `Claim alerts, ${alerts.newCount} new` : undefined} onClick={() => open("alerts")}>
+              <Icon name="bell"/><span>Claim alerts</span>{alerts.newCount > 0 && <i className="count-badge" aria-hidden="true">{alerts.newCount > 99 ? "99+" : alerts.newCount}</i>}<Icon name="next" size={17}/>
+            </button>
             <button className="row" onClick={() => open("saved")}><Icon name="saved"/><span>Saved prospects</span><Icon name="next" size={17}/></button>
           </div>
           <h2>Starting points</h2>
@@ -1068,6 +1076,11 @@ export default function Home() {
         {scanPanel && <ScanResults scan={scan} repeat={() => start(panel)} onPick={row => fly(row, panel)}/>}
         {panel === "recent" && <RecentClosures onGoTo={e => fly({ name: e.name, lon: e.lon, lat: e.lat, mappedActive: e.covered || e.reversed,
           historical: e.reversed ? undefined : { name: e.name, serial: e.id, product: e.type, lon: e.lon, lat: e.lat } }, "recent")}/>}
+        {/* A new or reversed-closure claim is an active record; only a closure gets the archive cross-check. */}
+        {panel === "alerts" && <ClaimAlerts alerts={alerts} getViewBBox={viewBBox}
+          onGoTo={bbox => map.current?.getView().fit(transformExtent(bbox, "EPSG:4326", "EPSG:3857"), { duration: 500, padding: [30, 30, 30, 30] })}
+          onOpenChange={c => fly({ name: c.name, lon: c.lon, lat: c.lat, mappedActive: c.kind !== "closed" || !!c.covered,
+            historical: c.kind === "closed" ? { name: c.name, serial: c.id, product: c.type, lon: c.lon, lat: c.lat } : undefined }, "alerts")}/>}
         {(panel === "saved" || panel === "sale") && <ProspectBook book={book} sale={panel === "sale"} selectedId={selectedId} select={setSelectedId}
           prepare={id => open("sale", id)} find={() => open("find")} inspect={p => fly(p.source ?? { lon: p.lon, lat: p.lat, name: p.label }, "saved")}/>}
 
