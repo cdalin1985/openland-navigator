@@ -8,7 +8,7 @@ import { index, integer, primaryKey, real, sqliteTable, text } from "drizzle-orm
 
 /**
  * Claim-alert watch areas. Each belongs to the email address that Sign in with
- * ChatGPT reported when it was created; alerts for it go to that address.
+ * ChatGPT reported when it was saved; only that person can see or remove it.
  */
 export const watches = sqliteTable(
   "watches",
@@ -20,21 +20,19 @@ export const watches = sqliteTable(
     minLat: real("min_lat").notNull(),
     maxLon: real("max_lon").notNull(),
     maxLat: real("max_lat").notNull(),
-    /** Random secret in every alert email's one-click unsubscribe link. */
-    unsubscribeToken: text("unsubscribe_token").notNull().unique(),
     createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
   },
   table => [index("watches_email_idx").on(table.email)],
 );
 
-/** Changes already emailed for a watch, so a re-run or a retry never sends one twice. */
-export const alertSends = sqliteTable(
-  "alert_sends",
+/** Changes the person has marked as seen for a watch area, so they stop showing as new. */
+export const seenChanges = sqliteTable(
+  "seen_changes",
   {
     watchId: integer("watch_id").notNull().references(() => watches.id, { onDelete: "cascade" }),
     /** "<date>:<kind>:<BLM case number>", unique per change. */
     eventKey: text("event_key").notNull(),
-    sentAt: text("sent_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+    seenAt: text("seen_at").notNull().default(sql`CURRENT_TIMESTAMP`),
   },
   table => [primaryKey({ columns: [table.watchId, table.eventKey] })],
 );

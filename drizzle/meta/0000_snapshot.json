@@ -1,11 +1,11 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "051cf110-1bbe-4223-8fcb-518d3c2f77b1",
+  "id": "d74351a1-1da4-4073-bfef-f0d7853307f0",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "tables": {
-    "alert_sends": {
-      "name": "alert_sends",
+    "seen_changes": {
+      "name": "seen_changes",
       "columns": {
         "watch_id": {
           "name": "watch_id",
@@ -21,8 +21,8 @@
           "notNull": true,
           "autoincrement": false
         },
-        "sent_at": {
-          "name": "sent_at",
+        "seen_at": {
+          "name": "seen_at",
           "type": "text",
           "primaryKey": false,
           "notNull": true,
@@ -32,9 +32,9 @@
       },
       "indexes": {},
       "foreignKeys": {
-        "alert_sends_watch_id_watches_id_fk": {
-          "name": "alert_sends_watch_id_watches_id_fk",
-          "tableFrom": "alert_sends",
+        "seen_changes_watch_id_watches_id_fk": {
+          "name": "seen_changes_watch_id_watches_id_fk",
+          "tableFrom": "seen_changes",
           "tableTo": "watches",
           "columnsFrom": [
             "watch_id"
@@ -47,12 +47,12 @@
         }
       },
       "compositePrimaryKeys": {
-        "alert_sends_watch_id_event_key_pk": {
+        "seen_changes_watch_id_event_key_pk": {
           "columns": [
             "watch_id",
             "event_key"
           ],
-          "name": "alert_sends_watch_id_event_key_pk"
+          "name": "seen_changes_watch_id_event_key_pk"
         }
       },
       "uniqueConstraints": {},
@@ -110,13 +110,6 @@
           "notNull": true,
           "autoincrement": false
         },
-        "unsubscribe_token": {
-          "name": "unsubscribe_token",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "text",
@@ -127,13 +120,6 @@
         }
       },
       "indexes": {
-        "watches_unsubscribe_token_unique": {
-          "name": "watches_unsubscribe_token_unique",
-          "columns": [
-            "unsubscribe_token"
-          ],
-          "isUnique": true
-        },
         "watches_email_idx": {
           "name": "watches_email_idx",
           "columns": [

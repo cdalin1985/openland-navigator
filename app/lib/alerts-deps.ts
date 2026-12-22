@@ -1,33 +1,16 @@
 /**
- * Live dependencies for the claim-alert routes: the Site's D1 database and its
- * secrets, read from the Cloudflare runtime. Set these in the Site's settings
- * (Sites in ChatGPT > the site > More actions > Settings), never in code or
- * .openai/hosting.json:
- *   RESEND_API_KEY     Resend API key
- *   ALERTS_FROM        sender, e.g. "OpenLand Alerts <alerts@yourdomain.com>" (domain verified in Resend)
- *   ALERTS_RUN_SECRET  long random string; the same value goes in the GitHub secret of that name
+ * Live dependencies for the claim-alert routes: the Site's D1 database
+ * (binding `DB`, from "d1": "DB" in .openai/hosting.json). No secrets are needed.
  */
-import { env } from "cloudflare:workers";
 import { getDb } from "../../db";
 import type { AlertsDeps } from "./alerts-api";
 import { alertsStore } from "./alerts-store";
-
-type AlertEnv = { RESEND_API_KEY?: string; ALERTS_FROM?: string; ALERTS_RUN_SECRET?: string };
-
-export function liveAlertsDeps(): AlertsDeps {
-  const e = env as unknown as AlertEnv;
-  return {
-    store: alertsStore(getDb()),
-    email: { apiKey: e.RESEND_API_KEY, from: e.ALERTS_FROM },
-    runSecret: e.ALERTS_RUN_SECRET,
-  };
-}
 
 /** Run a handler, turning a missing database (alerts not set up on this Site yet) into a clear 503. */
 export async function withAlerts(run: (deps: AlertsDeps) => Promise<Response>): Promise<Response> {
   let deps: AlertsDeps;
   try {
-    deps = liveAlertsDeps();
+    deps = { store: alertsStore(getDb()) };
   } catch {
     return Response.json({ error: "Claim alerts aren't set up on this site yet (no database)." }, { status: 503 });
   }

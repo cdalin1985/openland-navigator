@@ -1,18 +1,16 @@
 /**
- * Claim alerts: matching, email content and the request handlers, with an
- * in-memory store and a fake email sender. The SQL store is tested separately
- * against a real local D1 in tests/alerts-store.test.mjs.
+ * Claim alerts: matching and the request handlers, with an in-memory store. The
+ * SQL store is tested separately against a real local D1 in tests/alerts-store.test.mjs.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  ALERT_WINDOW_DAYS, MAX_WATCHES_PER_PERSON, boxSquareMiles, buildDigest, changesForWatch, eventKey, watchBoxProblem,
+  MAX_SEEN_PER_REQUEST, MAX_WATCHES_PER_PERSON, boxSquareMiles, changesForWatch, eventKey, isEventKey, newChangesForWatch, seenPruneDate, watchBoxProblem,
 } from "../app/lib/alerts.ts";
-import { handleCreateWatch, handleDeleteWatch, handleListWatches, handleRun, handleUnsubscribe, secretsMatch, userEmail } from "../app/lib/alerts-api.ts";
+import { handleCreateWatch, handleDeleteWatch, handleListWatches, handleMarkSeen, userEmail } from "../app/lib/alerts-api.ts";
 
-const now = new Date("2026-11-23T12:00:00Z");
 const box = [-112.2, 46.4, -111.9, 46.6];
-const watch = { id: 1, email: "a@example.com", name: "Elkhorns", minLon: -112.2, minLat: 46.4, maxLon: -111.9, maxLat: 46.6, unsubscribeToken: "a".repeat(32), createdAt: "2026-11-20 08:00:00" };
+const watch = { id: 1, name: "Elkhorns", minLon: -112.2, minLat: 46.4, maxLon: -111.9, maxLat: 46.6, createdAt: "2026-11-20 08:00:00" };
 const ev = (o) => ({ date: "2026-11-22", kind: "closed", id: "MT1", name: "Lucky", type: "placer", acres: 20, lon: -112.0, lat: 46.5, covered: false, ...o });
 
 test("watch boxes: Montana only, not empty, not bigger than the limit", () => {
@@ -24,7 +22,7 @@ test("watch boxes: Montana only, not empty, not bigger than the limit", () => {
   assert.ok(Math.abs(boxSquareMiles([-112, 46, -111, 47]) - 3302) < 40, "1° × 1° at 46.5°N is about 3,300 sq mi");
 });
 
-test("a watch gets in-box, recent, unsent changes of the emailed kinds only", () => {
+test("a watch's alerts are in-box changes of the alert kinds, from the day it was saved", () => {
   const changes = { events: [
     ev({ id: "IN" }),
     ev({ id: "OUT", lon: -110 }),
@@ -32,47 +30,43 @@ test("a watch gets in-box, recent, unsent changes of the emailed kinds only", ()
     ev({ id: "BACK", kind: "reopened" }),
     ev({ id: "DROP", kind: "removed" }),
     ev({ id: "REV", reversed: true }),
-    ev({ id: "OLD", date: "2026-11-01" }),
+    ev({ id: "SAMEDAY", date: "2026-11-20" }),
     ev({ id: "BEFORE", date: "2026-11-19" }),
-    ev({ id: "SENT" }),
   ] };
-  const sent = new Set([eventKey(ev({ id: "SENT" }))]);
-  const got = changesForWatch(changes, watch, sent, now).map(e => e.id).sort();
-  assert.deepEqual(got, ["BACK", "IN", "NEW"]);
-  assert.ok(ALERT_WINDOW_DAYS >= 3);
+  assert.deepEqual(changesForWatch(changes, watch).map(e => e.id).sort(), ["BACK", "IN", "NEW", "SAMEDAY"]);
 });
 
-test("the email lists each section, links each claim and escapes names", () => {
-  const d = buildDigest({ ...watch, name: "<Elk & co>" }, [ev({ name: "A<b>" }), ev({ id: "MT2", kind: "new", name: "Fresh", covered: undefined })], "https://site.example/", "https://site.example/api/alerts/unsubscribe?token=x");
-  assert.equal(d.subject, "OpenLand: 1 claim closed, 1 new claim filed in <Elk & co>");
-  assert.match(d.text, /Claims that closed:\n- A<b> \(Placer claim, 20\.0 ac, MT1, seen 2026-11-22, no active claim mapped on this spot\)/);
-  assert.match(d.text, /https:\/\/site\.example\/\?lat=46\.50000&lon=-112\.00000/);
-  assert.match(d.html, /&lt;Elk &amp; co&gt;/);
-  assert.match(d.html, /A&lt;b&gt;/);
-  assert.doesNotMatch(d.html, /<b>A/);
-  assert.match(d.text, /Stop alerts for this area: https:\/\/site\.example\/api\/alerts\/unsubscribe\?token=x/);
-  assert.match(d.text, /Closed is not the same as open to stake/);
+test("seen changes drop out of the new list, which is newest first", () => {
+  const changes = { events: [ev({ id: "A", date: "2026-11-21" }), ev({ id: "B", date: "2026-11-23" }), ev({ id: "C" })] };
+  const seen = new Set([eventKey(ev({ id: "C" }))]);
+  assert.deepEqual(newChangesForWatch(changes, watch, seen).map(e => e.id), ["B", "A"]);
+});
+
+test("change keys: only well-formed keys of alert kinds are accepted", () => {
+  assert.ok(isEventKey("2026-12-20:closed:MT101234567"));
+  assert.ok(isEventKey("2026-12-20:new:MMC 12345"), "older case numbers can contain a space");
+  assert.ok(isEventKey(eventKey(ev({}))));
+  for (const bad of ["", "2026-12-20:removed:MT1", "20261220:closed:MT1", "2026-12-20:closed:", "2026-12-20:closed:a:b", `2026-12-20:closed:${"x".repeat(61)}`, 7, null]) assert.equal(isEventKey(bad), false, String(bad));
+  assert.equal(seenPruneDate(new Date("2026-12-22T00:00:00Z")), "2026-06-05");
 });
 
 /** In-memory store with the same behaviour as app/lib/alerts-store.ts. */
 function memoryStore() {
   let next = 1;
-  const rows = [], sends = new Map();
+  const rows = [], seen = new Map();
   return {
-    rows, sends,
+    rows, seen,
     listWatches: async email => rows.filter(r => r.email === email),
     countWatches: async email => rows.filter(r => r.email === email).length,
     createWatch: async w => { const r = { ...w, id: next++, createdAt: "2026-11-21 00:00:00" }; rows.push(r); return r; },
-    deleteWatch: async (email, id) => { const i = rows.findIndex(r => r.id === id && r.email === email); if (i < 0) return false; rows.splice(i, 1); sends.delete(id); return true; },
-    findByToken: async t => rows.find(r => r.unsubscribeToken === t) ?? null,
-    deleteByToken: async t => { const i = rows.findIndex(r => r.unsubscribeToken === t); if (i < 0) return false; sends.delete(rows[i].id); rows.splice(i, 1); return true; },
-    allWatches: async () => [...rows],
-    sentKeys: async id => new Set(sends.get(id) ?? []),
-    recordSends: async (id, keys) => sends.set(id, [...(sends.get(id) ?? []), ...keys]),
+    deleteWatch: async (email, id) => { const i = rows.findIndex(r => r.id === id && r.email === email); if (i < 0) return false; rows.splice(i, 1); seen.delete(id); return true; },
+    seenKeys: async ids => new Map(ids.map(id => [id, [...(seen.get(id) ?? [])]])),
+    markSeen: async (id, keys, pruneBefore) => seen.set(id, [...new Set([...(seen.get(id) ?? []).filter(k => k >= pruneBefore), ...keys])]),
   };
 }
 const req = (method, path, { headers = {}, body } = {}) => new Request(`https://site.example${path}`, { method, headers: { "content-type": "application/json", ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
 const asUser = { "oai-authenticated-user-email": " A@Example.com " };
+const asOther = { "oai-authenticated-user-email": "b@example.com" };
 
 test("identity comes only from Sign in with ChatGPT's header", () => {
   assert.equal(userEmail(req("GET", "/", { headers: asUser })), "a@example.com");
@@ -82,17 +76,21 @@ test("identity comes only from Sign in with ChatGPT's header", () => {
 
 test("listing and saving watch areas requires sign-in and validates the box", async () => {
   const store = memoryStore();
-  const deps = { store, email: {} };
-  assert.equal((await handleListWatches(req("GET", "/api/watches"), deps)).status, 401);
+  const deps = { store };
+  const signedOut = await handleListWatches(req("GET", "/api/watches"), deps);
+  assert.equal(signedOut.status, 200, "signed out is a normal answer, so the page doesn't log an error on every visit");
+  assert.deepEqual(await signedOut.json(), { signedIn: false });
+  assert.equal((await handleCreateWatch(req("POST", "/api/watches", { body: { box } }), deps)).status, 401);
   const created = await handleCreateWatch(req("POST", "/api/watches", { headers: asUser, body: { box, name: "  My   creek  " } }), deps);
   assert.equal(created.status, 201);
   assert.equal((await created.json()).watch.name, "My creek");
-  assert.match(store.rows[0].unsubscribeToken, /^[0-9a-f]{32}$/);
+  assert.equal(store.rows[0].email, "a@example.com");
   assert.equal((await handleCreateWatch(req("POST", "/api/watches", { headers: asUser, body: { box: [-100, 30, -99, 31] } }), deps)).status, 400);
   assert.equal((await handleCreateWatch(req("POST", "/api/watches", { headers: { ...asUser, "sec-fetch-site": "cross-site" }, body: { box } }), deps)).status, 403);
   const list = await (await handleListWatches(req("GET", "/api/watches", { headers: asUser }), deps)).json();
-  assert.equal(list.emailEnabled, false);
-  assert.deepEqual(list.watches.map(w => w.box), [box]);
+  assert.equal(list.signedIn, true);
+  assert.deepEqual(list.watches.map(w => [w.box, w.seen]), [[box, []]]);
+  assert.equal((await (await handleListWatches(req("GET", "/api/watches", { headers: asOther }), deps)).json()).watches.length, 0, "others can't see it");
   for (let i = 1; i < MAX_WATCHES_PER_PERSON; i++) await handleCreateWatch(req("POST", "/api/watches", { headers: asUser, body: { box } }), deps);
   const over = await handleCreateWatch(req("POST", "/api/watches", { headers: asUser, body: { box } }), deps);
   assert.equal(over.status, 400);
@@ -101,70 +99,34 @@ test("listing and saving watch areas requires sign-in and validates the box", as
 
 test("people can only delete their own watch areas", async () => {
   const store = memoryStore();
-  const deps = { store, email: {} };
+  const deps = { store };
   await handleCreateWatch(req("POST", "/api/watches", { headers: asUser, body: { box } }), deps);
-  const other = { "oai-authenticated-user-email": "b@example.com" };
-  assert.equal((await handleDeleteWatch(req("DELETE", "/api/watches/1", { headers: other }), deps, "1")).status, 404);
+  assert.equal((await handleDeleteWatch(req("DELETE", "/api/watches/1", { headers: asOther }), deps, "1")).status, 404);
   assert.equal(store.rows.length, 1);
+  assert.equal((await handleDeleteWatch(req("DELETE", "/api/watches/1", { headers: { ...asUser, "sec-fetch-site": "cross-site" } }), deps, "1")).status, 403);
+  assert.equal((await handleDeleteWatch(req("DELETE", "/api/watches/x", { headers: asUser }), deps, "x")).status, 400);
   assert.equal((await handleDeleteWatch(req("DELETE", "/api/watches/1", { headers: asUser }), deps, "1")).status, 200);
   assert.equal(store.rows.length, 0);
 });
 
-test("unsubscribe: GET only asks, POST stops the alerts", async () => {
+test("marking seen: own areas only, valid keys only, and it shows up in the list", async () => {
   const store = memoryStore();
-  const deps = { store, email: {} };
-  await store.createWatch({ ...watch, unsubscribeToken: "b".repeat(32) });
-  const ask = await handleUnsubscribe(req("GET", `/api/alerts/unsubscribe?token=${"b".repeat(32)}`), deps);
-  assert.match(await ask.text(), /Stop alerts for this area/);
-  assert.equal(store.rows.length, 1, "a link scanner fetching the URL doesn't unsubscribe anyone");
-  const done = await handleUnsubscribe(req("POST", `/api/alerts/unsubscribe?token=${"b".repeat(32)}`), deps);
-  assert.match(await done.text(), /won't get alerts/);
-  assert.equal(store.rows.length, 0);
-  assert.equal((await handleUnsubscribe(req("GET", "/api/alerts/unsubscribe?token=nope"), deps)).status, 400);
-});
-
-const changesFile = (events) => ({ version: 1, generatedAt: "2026-11-23T09:30:00Z", trackingSince: "2026-11-18", windowDays: 120, counts: { notClosed: 1, closed: 1 }, events });
-
-test("the nightly run needs the shared secret", async () => {
-  const deps = { store: memoryStore(), email: {}, runSecret: "s3cret-value" };
-  assert.equal((await handleRun(req("POST", "/api/alerts/run", { body: changesFile([]) }), deps)).status, 401);
-  assert.equal((await handleRun(req("POST", "/api/alerts/run", { headers: { authorization: "Bearer wrong-value!" }, body: changesFile([]) }), deps)).status, 401);
-  assert.equal((await handleRun(req("POST", "/api/alerts/run", { headers: { authorization: "Bearer s3cret-value" }, body: changesFile([]) }), { ...deps, runSecret: undefined })).status, 503);
-  assert.ok(secretsMatch("abc", "abc") && !secretsMatch("abc", "abd") && !secretsMatch("", ""));
-});
-
-test("without email configured the run reports what it would send and records nothing", async () => {
-  const store = memoryStore();
-  await store.createWatch({ ...watch });
-  let calls = 0;
-  const deps = { store, email: {}, runSecret: "k", send: async () => { calls++; return { ok: true, id: "x" }; }, now: () => now };
-  const res = await handleRun(req("POST", "/api/alerts/run", { headers: { authorization: "Bearer k" }, body: changesFile([ev({})]) }), deps);
-  assert.deepEqual(await res.json(), { watches: 1, withChanges: 1, changes: 1, sent: 0, failed: 0, dryRun: true, errors: [] });
-  assert.equal(calls, 0);
-  assert.equal(store.sends.size, 0);
-});
-
-test("with email configured each change is sent once, with unsubscribe headers; failures retry next run", async () => {
-  const store = memoryStore();
-  await store.createWatch({ ...watch });
-  const sent = [];
-  let fail = true;
-  const send = async (cfg, msg) => { if (fail) return { ok: false, error: "Resend HTTP 500" }; sent.push({ cfg, msg }); return { ok: true, id: "em_1" }; };
-  const deps = { store, email: { apiKey: "re_test", from: "OpenLand <a@x.dev>" }, runSecret: "k", send, now: () => now };
-  const run = () => handleRun(req("POST", "/api/alerts/run", { headers: { authorization: "Bearer k" }, body: changesFile([ev({}), ev({ id: "MT2", kind: "new" })]) }), deps);
-  const first = await run();
-  assert.equal(first.status, 502);
-  assert.equal((await first.json()).failed, 1);
-  assert.equal(store.sends.size, 0, "a failed send isn't recorded, so the next run retries it");
-  fail = false;
-  const second = await (await run()).json();
-  assert.equal(second.sent, 1);
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].msg.to, "a@example.com");
-  assert.match(sent[0].msg.headers["List-Unsubscribe"], /^<https:\/\/site\.example\/api\/alerts\/unsubscribe\?token=a{32}>$/);
-  assert.equal(sent[0].msg.headers["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click");
-  assert.match(sent[0].msg.idempotencyKey, /^watch-1-[0-9a-f]{64}$/);
-  const third = await (await run()).json();
-  assert.equal(third.sent, 0, "already-sent changes aren't emailed again");
-  assert.equal(sent.length, 1);
+  const deps = { store, now: () => new Date("2026-12-22T00:00:00Z") };
+  await handleCreateWatch(req("POST", "/api/watches", { headers: asUser, body: { box } }), deps);
+  await handleCreateWatch(req("POST", "/api/watches", { headers: asOther, body: { box } }), deps);
+  const keys = ["2026-12-20:closed:MT1", "2026-12-21:new:MT2"];
+  const mark = (headers, body) => handleMarkSeen(req("POST", "/api/watches/seen", { headers, body }), deps);
+  assert.equal((await mark({}, { items: [{ id: 1, keys }] })).status, 401);
+  assert.equal((await mark({ ...asUser, "sec-fetch-site": "cross-site" }, { items: [{ id: 1, keys }] })).status, 403);
+  for (const bad of [{}, { items: "x" }, { items: [{ id: "1", keys }] }, { items: [{ id: 1, keys: ["nope"] }] }, { items: [{ id: 1, keys: "x" }] }]) {
+    assert.equal((await mark(asUser, bad)).status, 400, JSON.stringify(bad));
+  }
+  const tooMany = Array.from({ length: MAX_SEEN_PER_REQUEST + 1 }, (_, i) => `2026-12-20:closed:MT${i}`);
+  assert.equal((await mark(asUser, { items: [{ id: 1, keys: tooMany }] })).status, 400);
+  const ok = await mark(asUser, { items: [{ id: 1, keys: [...keys, keys[0]] }, { id: 2, keys }] });
+  assert.deepEqual(await ok.json(), { marked: 1, skipped: 1 });
+  assert.deepEqual(store.seen.get(1), keys);
+  assert.equal(store.seen.get(2), undefined, "someone else's area is never written");
+  const list = await (await handleListWatches(req("GET", "/api/watches", { headers: asUser }), deps)).json();
+  assert.deepEqual(list.watches[0].seen, keys);
 });

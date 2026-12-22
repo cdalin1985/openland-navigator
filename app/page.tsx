@@ -28,7 +28,7 @@ import {
 } from "./lib/land-status";
 import { checkLandSmart, loadAllAreas, offlineFlowlines, type BBox } from "./lib/offline";
 import OfflineAreas from "./components/OfflineAreas";
-import ClaimAlerts from "./components/ClaimAlerts";
+import ClaimAlerts, { useClaimAlerts, type ChangesState } from "./components/ClaimAlerts";
 import RecentClosures from "./components/RecentClosures";
 import { loadClaimChanges, recentClosureIds } from "./lib/claim-changes";
 import { HOTSPOTS, HOTSPOTS_CHECKED } from "./lib/hotspots";
@@ -135,6 +135,9 @@ export default function Home() {
   const [selectedCabin, setSelectedCabin] = useState<Cabin | null>(null);
   const [claimIconNote, setClaimIconNote] = useState("");
   const [recentOpen, setRecentOpen] = useState(false);
+  // The nightly claim-change list, shared by the recent-closure rings and claim alerts.
+  const [claimChanges, setClaimChanges] = useState<ChangesState>(null);
+  const alerts = useClaimAlerts(claimChanges);
   const [parcelMessage, setParcelMessage] = useState("");
   const [claim, setClaim] = useState<MiningClaim | null>(null);
   const [activeClaimsList, setActiveClaimsList] = useState<MiningClaim[]>([]);
@@ -542,16 +545,6 @@ export default function Home() {
     };
     inspectRef.current = runInspect;
 
-    // Links like ?lat=46.5&lon=-112.1 (in claim-alert emails) open the map there and run the land check.
-    const linked = new URLSearchParams(window.location.search);
-    const linkLat = Number(linked.get("lat")), linkLon = Number(linked.get("lon"));
-    if (linked.has("lat") && linked.has("lon") && Number.isFinite(linkLat) && Number.isFinite(linkLon)
-      && linkLon >= MONTANA_BBOX[0] && linkLon <= MONTANA_BBOX[2] && linkLat >= MONTANA_BBOX[1] && linkLat <= MONTANA_BBOX[3]) {
-      instance.getView().setCenter(fromLonLat([linkLon, linkLat]));
-      instance.getView().setZoom(15);
-      window.setTimeout(() => { void runInspect(linkLon, linkLat); }, 0);
-    }
-
     const selectCabin = (cabin: Cabin) => {
       setParcelOpen(false); setClaimOpen(false); setPlaceResults([]); setSearchMessage(""); setLayers(false);
       setDestination(null); setSelectedPlace(null);
@@ -648,13 +641,14 @@ export default function Home() {
     refreshClaimIcons.current = loadIcons;
     // Ring claims the nightly watch saw close recently. Only a highlight: if the list can't load, icons show as usual.
     void loadClaimChanges().then(changes => {
+      setClaimChanges(changes);
       recentClosedIds.current = recentClosureIds(changes);
       closedClaimSource.current.getFeatures().forEach(f => {
         const m = f.get("marker") as ClaimMarker;
         f.set("marker", { ...m, recent: recentClosedIds.current.has(m.id) });
       });
       closedClaimSource.current.changed();
-    }).catch(() => undefined);
+    }).catch(() => setClaimChanges("error"));
     void (async () => {
       try {
         const config = await (await fetch("/api/google/config")).json() as { enabled?: boolean; key?: string };
@@ -1491,8 +1485,10 @@ export default function Home() {
       {navTab === "more" && <div className="tab-content">
         <div className="quick-grid"><button onClick={() => { openTab("explore"); locate(); }}><b>⌾</b><span>My location</span></button><button onClick={() => { openTab("explore"); setLayers(true); }}><b>▱</b><span>Map layers</span></button><button onClick={() => { setBase(base === "usgs" ? "topo" : base === "topo" && googleMaps ? "google" : "usgs"); openTab("explore"); }}><b>◫</b><span>{base === "usgs" ? "Topo map" : base === "topo" && googleMaps ? "Google satellite" : "USGS satellite"}</span></button><button onClick={clearMap}><b>⌫</b><span>Clear destination</span></button></div>
         <ClaimAlerts
+          alerts={alerts}
           getViewBBox={viewBBox}
           onGoTo={bbox => { openTab("explore"); map.current?.getView().fit(transformExtent(bbox, "EPSG:4326", "EPSG:3857"), { duration: 600, padding: [40, 40, 40, 40] }); }}
+          onOpenChange={(lon, lat) => { openTab("explore"); map.current?.getView().animate({ center: fromLonLat([lon, lat]), zoom: 15, duration: 600 }); inspectRef.current?.(lon, lat); }}
         />
         <OfflineAreas
           getViewBBox={viewBBox}
@@ -1504,7 +1500,7 @@ export default function Home() {
     </section>}
 
 
-    <nav aria-label="Primary"><button className={navTab === "explore" ? "active" : ""} onClick={() => openTab("explore")}>⌖<small>Explore</small></button><button className={navTab === "routes" ? "active" : ""} onClick={() => openTab("routes")}>↗<small>Routes</small></button><button className={navTab === "saved" ? "active" : ""} onClick={() => openTab("saved")}>☆<small>Saved</small></button><button className={navTab === "more" ? "active" : ""} onClick={() => openTab("more")}>☰<small>More</small></button></nav>
+    <nav aria-label="Primary"><button className={navTab === "explore" ? "active" : ""} onClick={() => openTab("explore")}>⌖<small>Explore</small></button><button className={navTab === "routes" ? "active" : ""} onClick={() => openTab("routes")}>↗<small>Routes</small></button><button className={navTab === "saved" ? "active" : ""} onClick={() => openTab("saved")}>☆<small>Saved</small></button><button className={navTab === "more" ? "active" : ""} aria-label={alerts.newCount ? `More, ${alerts.newCount} new claim alerts` : undefined} onClick={() => openTab("more")}>☰<small>More</small>{alerts.newCount > 0 && <i className="nav-badge" aria-hidden="true">{alerts.newCount > 99 ? "99+" : alerts.newCount}</i>}</button></nav>
   </main>;
 }
 

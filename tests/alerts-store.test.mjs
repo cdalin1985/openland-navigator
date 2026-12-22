@@ -9,7 +9,7 @@ import { drizzle } from "drizzle-orm/d1";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import * as schema from "../db/schema.ts";
 import { alertsStore } from "../app/lib/alerts-store.ts";
-import { handleRun } from "../app/lib/alerts-api.ts";
+import { handleListWatches, handleMarkSeen } from "../app/lib/alerts-api.ts";
 
 let mf, store;
 before(async () => {
@@ -26,54 +26,47 @@ before(async () => {
 });
 after(async () => { await mf?.dispose(); });
 
-const area = (email, token) => ({ email, name: "Elkhorns", minLon: -112.2, minLat: 46.4, maxLon: -111.9, maxLat: 46.6, unsubscribeToken: token });
+const area = (email) => ({ email, name: "Elkhorns", minLon: -112.2, minLat: 46.4, maxLon: -111.9, maxLat: 46.6 });
 
 test("watches are stored per person and only the owner can delete one", async () => {
-  const a = await store.createWatch(area("a@example.com", "1".repeat(32)));
-  await store.createWatch(area("b@example.com", "2".repeat(32)));
+  const a = await store.createWatch(area("a@example.com"));
+  const b = await store.createWatch(area("b@example.com"));
   assert.equal(a.email, "a@example.com");
   assert.match(a.createdAt, /^\d{4}-\d{2}-\d{2} /, "D1 fills created_at");
   assert.equal(await store.countWatches("a@example.com"), 1);
-  assert.deepEqual((await store.listWatches("b@example.com")).map(w => w.unsubscribeToken), ["2".repeat(32)]);
+  assert.deepEqual((await store.listWatches("b@example.com")).map(w => w.id), [b.id]);
   assert.equal(await store.deleteWatch("b@example.com", a.id), false, "someone else's watch");
   assert.equal(await store.deleteWatch("a@example.com", a.id), true);
   assert.equal(await store.countWatches("a@example.com"), 0);
 });
 
-test("unsubscribe tokens are unique and removing by token also clears the sent log", async () => {
-  const w = await store.createWatch(area("c@example.com", "3".repeat(32)));
-  await assert.rejects(() => store.createWatch(area("d@example.com", "3".repeat(32))), "duplicate token is refused");
-  await store.recordSends(w.id, ["k1", "k2"]);
-  assert.equal((await store.findByToken("3".repeat(32))).id, w.id);
-  assert.equal(await store.deleteByToken("3".repeat(32)), true);
-  assert.equal(await store.findByToken("3".repeat(32)), null);
-  assert.equal((await store.sentKeys(w.id)).size, 0);
-  assert.equal(await store.deleteByToken("3".repeat(32)), false);
+test("seen-marks: per watch, past D1's 100-value limit, duplicates ignored, deleted with the watch", async () => {
+  const w = await store.createWatch(area("c@example.com"));
+  const other = await store.createWatch(area("c@example.com"));
+  const keys = Array.from({ length: 130 }, (_, i) => `2026-12-20:closed:MT${i}`);
+  await store.markSeen(w.id, keys, "2026-06-01");
+  await store.markSeen(w.id, keys.slice(0, 10), "2026-06-01");
+  const seen = await store.seenKeys([w.id, other.id, 999999]);
+  assert.equal(seen.get(w.id).length, 130);
+  assert.deepEqual(seen.get(other.id), []);
+  assert.deepEqual(seen.get(999999), []);
+  assert.equal(await store.deleteWatch("c@example.com", w.id), true);
+  assert.deepEqual((await store.seenKeys([w.id])).get(w.id), [], "a deleted watch leaves no seen-marks behind");
 });
 
-test("sent keys survive D1's 100-value limit and duplicates are ignored", async () => {
-  const w = await store.createWatch(area("e@example.com", "4".repeat(32)));
-  const keys = Array.from({ length: 130 }, (_, i) => `2026-11-22:closed:MT${i}`);
-  await store.recordSends(w.id, keys);
-  await store.recordSends(w.id, keys.slice(0, 10));
-  assert.equal((await store.sentKeys(w.id)).size, 130);
+test("old seen-marks are pruned when new ones are written", async () => {
+  const w = await store.createWatch(area("d@example.com"));
+  await store.markSeen(w.id, ["2026-01-05:closed:OLD", "2026-11-30:new:KEEP"], "2025-01-01");
+  await store.markSeen(w.id, ["2026-12-21:closed:NEW"], "2026-06-01");
+  assert.deepEqual((await store.seenKeys([w.id])).get(w.id).sort(), ["2026-11-30:new:KEEP", "2026-12-21:closed:NEW"]);
 });
 
-test("a full nightly run against the real database sends once per change", async () => {
-  const w = await store.createWatch(area("f@example.com", "5".repeat(32)));
-  const sent = [];
-  const deps = { store, email: { apiKey: "re_test", from: "OpenLand <a@x.dev>" }, runSecret: "k", send: async (_c, msg) => { sent.push(msg.to); return { ok: true, id: "em" }; }, now: () => new Date() };
-  const today = new Date().toISOString().slice(0, 10);
-  const body = { version: 1, generatedAt: new Date().toISOString(), trackingSince: today, windowDays: 120, counts: { notClosed: 1, closed: 1 }, events: [
-    { date: today, kind: "closed", id: "MT9", name: "Lucky", type: "placer", acres: 20, lon: -112.0, lat: 46.5, covered: false },
-  ] };
-  const run = () => handleRun(new Request("https://site.example/api/alerts/run", { method: "POST", headers: { authorization: "Bearer k", "content-type": "application/json" }, body: JSON.stringify(body) }), deps);
-  // Watches saved by the earlier tests share this area, so count only this test's recipient.
-  const first = await (await run()).json();
-  assert.ok(first.sent >= 1);
-  assert.equal(sent.filter(to => to === "f@example.com").length, 1);
-  const second = await (await run()).json();
-  assert.equal(second.sent, 0);
-  assert.equal(sent.filter(to => to === "f@example.com").length, 1);
-  assert.equal((await store.sentKeys(w.id)).size, 1);
+test("the handlers work end to end against the real database", async () => {
+  const deps = { store, now: () => new Date("2026-12-22T00:00:00Z") };
+  const w = await store.createWatch(area("e@example.com"));
+  const headers = { "content-type": "application/json", "oai-authenticated-user-email": "e@example.com" };
+  const marked = await handleMarkSeen(new Request("https://site.example/api/watches/seen", { method: "POST", headers, body: JSON.stringify({ items: [{ id: w.id, keys: ["2026-12-21:closed:MT9"] }] }) }), deps);
+  assert.deepEqual(await marked.json(), { marked: 1, skipped: 0 });
+  const list = await (await handleListWatches(new Request("https://site.example/api/watches", { headers }), deps)).json();
+  assert.deepEqual(list.watches.map(x => x.seen), [["2026-12-21:closed:MT9"]]);
 });
