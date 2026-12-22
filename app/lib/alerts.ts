@@ -4,7 +4,7 @@
  * A watch is a map box someone saved while signed in with ChatGPT. The app
  * already loads the nightly Montana claim-change list (app/lib/claim-changes.ts);
  * the changes inside a watch's box that the person hasn't marked as seen show as
- * new in More > Claim alerts, with a count on the More button. Only claims
+ * new in the Claim alerts panel, with a count on its link. Only claims
  * closing, new filings and BLM reversing a closure count; claims BLM silently
  * drops are left out (they're usually data clean-up, not news).
  */

@@ -1,11 +1,11 @@
 "use client";
 /**
- * "Claim alerts" for the More tab: save the current map view as a watch area and
+ * "Claim alerts" panel: save the current map view as a watch area and
  * see, right here, when BLM records a claim closing, a new claim filed, or a
  * closure reversed inside it. Uses Sign in with ChatGPT (Sites'
  * /signin-with-chatgpt) and /api/watches; the changes come from the nightly
  * claim-change list the page already loads. `useClaimAlerts` runs on the page
- * (for the count on the More button); the card shows its state.
+ * (for the count on the "Claim alerts" link); the card shows its state.
  */
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { MAX_WATCHES_PER_PERSON, eventKey, newChangesForWatch, seenBatches, type WatchArea } from "../lib/alerts";
@@ -62,7 +62,7 @@ type Props = {
   getViewBBox: () => BBox | null;
   onGoTo: (bbox: BBox) => void;
   /** Open the map at a change and run the land check there. */
-  onOpenChange: (lon: number, lat: number) => void;
+  onOpenChange: (change: ClaimChange) => void;
 };
 
 const KIND_LABEL: Record<string, string> = { closed: "Closed", new: "New claim", reopened: "Closure reversed" };
@@ -130,7 +130,6 @@ export default function ClaimAlerts({ alerts, getViewBBox, onGoTo, onOpenChange 
 
   return (
     <div className="about-card claim-alerts">
-      <small>CLAIM ALERTS</small>
       <p>Watch map areas and see here when BLM records a claim closing, a new claim filed, or a closure reversed inside them. Checked nightly, Montana only. Areas are saved to your ChatGPT sign-in, so they follow you to other devices.</p>
       {state.kind === "loading" && <p>Checking your alerts…</p>}
       {state.kind === "error" && <p role="alert">Couldn&apos;t load your alerts. Check your connection and try again.</p>}
@@ -160,7 +159,7 @@ export default function ClaimAlerts({ alerts, getViewBBox, onGoTo, onOpenChange 
                 {list.length > 0 && <ul className="alerts-changes" aria-label={`New changes in ${w.name}`}>
                   {list.slice(0, SHOW_PER_AREA).map(c => (
                     <li key={eventKey(c)}>
-                      <button onClick={() => onOpenChange(c.lon, c.lat)}>
+                      <button onClick={() => onOpenChange(c)}>
                         <i className={`alerts-kind ${c.kind}`}>{KIND_LABEL[c.kind] ?? c.kind}</i>
                         <span><b>{c.name}</b><small>{[TYPE_LABEL[c.type] ?? "Claim", c.acres ? `${c.acres.toFixed(1)} ac` : "", c.id, c.date].filter(Boolean).join(" · ")}</small></span>
                       </button>

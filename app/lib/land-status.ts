@@ -33,7 +33,7 @@ export const BLM_FEES = {
   processing: 25,
   location: 49,
   maintenancePerUnit: 200,
-  verifiedOn: "2026-11-01",
+  verifiedOn: "2026-12-15",
   sourceUrl: "https://www.blm.gov/programs/energy-and-minerals/mining-and-minerals/locatable-minerals/mining-claims/fees",
 } as const;
 
@@ -53,13 +53,19 @@ export type ArcgisFeature = {
  * arrives with HTTP 200), or a body with no `features` array, so callers can
  * never mistake a failed lookup for "nothing here".
  */
-export async function arcgisFeatures(url: string, signal?: AbortSignal): Promise<ArcgisFeature[]> {
+export async function arcgisPage(url: string, signal?: AbortSignal) {
   const res = await fetch(url, { signal: withTimeout(signal, 12_000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const data = (await res.json()) as { features?: ArcgisFeature[]; error?: { message?: string } };
+  const data = (await res.json()) as { features?: ArcgisFeature[]; exceededTransferLimit?: boolean; error?: { message?: string } };
   if (data.error) throw new Error(data.error.message || "ArcGIS query failed");
   if (!Array.isArray(data.features)) throw new Error("ArcGIS response had no features array");
-  return data.features;
+  return { features: data.features, truncated: data.exceededTransferLimit === true };
+}
+
+export async function arcgisFeatures(url: string, signal?: AbortSignal): Promise<ArcgisFeature[]> {
+  const page = await arcgisPage(url, signal);
+  if (page.truncated) throw new Error("Only part of the result was returned");
+  return page.features;
 }
 
 /**
@@ -111,11 +117,14 @@ export function closuresFrom(withdrawals: Attributes[], wilderness: Attributes[]
   const cautions: string[] = [];
   for (const w of wilderness) {
     const name = String(w.wildernessname ?? "").trim();
-    if (name) closed.push(`${name} — designated wilderness`);
+    closed.push(`${name || "USFS"} — designated wilderness`);
   }
   for (const w of withdrawals) {
     const status = String(w.CSE_DISP ?? "");
-    if (!ACTIVE_WITHDRAWAL_STATUS.has(status)) continue;
+    if (!ACTIVE_WITHDRAWAL_STATUS.has(status)) {
+      if (status !== "Status Record") cautions.push("Unrecognized withdrawal status. Check the case file.");
+      continue;
+    }
     const segregation = String(w.SEG_MIN ?? "").trim();
     if (/^NONE$/i.test(segregation)) continue;
     const kind = String(w.BLM_PROD ?? "Withdrawal").toLowerCase();
@@ -224,7 +233,10 @@ export async function checkLandAt(lon: number, lat: number, signal?: AbortSignal
   const publicOwner = pub.status === "fulfilled" ? String(pub.value[0]?.attributes?.OWNER ?? "") : "";
   const parcelOwner = parcelAttrs ? String(parcelAttrs.OwnerName ?? "") : "";
   const ownershipChecked = parcel.status === "fulfilled" && pub.status === "fulfilled";
-  const category = ownershipChecked ? classifyLand(publicOwner, parcelOwner) : "unknown";
+  const boundary = (parcel.status === "fulfilled" && parcel.value.length > 1) ||
+    (pub.status === "fulfilled" && pub.value.length > 1);
+  if (boundary) failed.push("overlapping ownership records");
+  const category = ownershipChecked && !boundary ? classifyLand(publicOwner, parcelOwner) : "unknown";
   const active = act.status === "fulfilled" ? act.value.map(f => f.attributes ?? {}) : [];
   const closedList = closed.status === "fulfilled" ? closed.value.map(f => f.attributes ?? {}) : [];
   const restrictions = closuresFrom(
@@ -581,11 +593,12 @@ export function buildStakingPacket(input: StakePacketInput): string {
     ...(snapped ? [] : [`Rotation: ${input.angleDeg}° clockwise from north`]),
     ...input.corners.map((c, i) => `Corner ${labels[i]}: ${fmt(c)}`),
     "Coordinates come from a map tap and phone GPS (often several metres off). Planning aid only.",
+    "Sampled points cannot establish mineral title or clearance for the full area. Confirm boundaries, other rights, legal access and entry with BLM and the county.",
     `County (parcel record): ${input.county || "verify"} · PLSS (county record, verify on the BLM plat): ${input.legal || "verify"}`,
     ...(input.pointChecks ? ["", "Land check (BLM + Montana cadastral):", ...input.pointChecks.map(p => `  • ${p.label}: ${p.verdict.short}`)] : []),
     "",
     "STEPS & DEADLINES (verify current rules before acting):",
-    "1. Confirm the ground is open: BLM MLRS (https://mlrs.blm.gov), county records, and posts on the ground. This app checked BLM withdrawals and USFS wilderness at the points above only.",
+    "1. Confirm the ground is open: BLM MLRS (https://mlrs.blm.gov), county records, and posts on the ground. Check the entire proposed claim for withdrawals and wilderness restrictions.",
     "2. Make a discovery of a valuable mineral deposit. Re-staking a closed claim needs the same discovery work as a new one (MCA 82-2-105).",
     "3. Post a notice at the discovery point: claim name, locator name(s), date, approximate dimensions (MCA 82-2-101(1)).",
     "4. Within 30 days: monument every corner (e.g. a 4-inch-square post 4 ft 6 in long, set 1 ft deep, with a mound), each marked with the claim name and corner (MCA 82-2-101(2)).",

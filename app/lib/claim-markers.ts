@@ -17,9 +17,9 @@
  * loading every active claim in the state; BLM's multipoint query, tried as a shortcut,
  * returns incomplete results), so those closed claims are marked "not checked".
  * The comparison only reads BLM's map; tapping a marker runs the full land check,
- * which is what decides whether ground is open to stake.
+ * which provides a starting point for mineral entry research.
  */
-import { CLAIMS_CLOSED_URL, CLAIMS_URL, arcgisFeatures, type ArcgisFeature } from "./land-status.ts";
+import { CLAIMS_CLOSED_URL, CLAIMS_URL, arcgisPage, type ArcgisFeature } from "./land-status.ts";
 import { pointInRings, type BBox } from "./offline.ts";
 
 export type ClaimType = "lode" | "placer" | "millsite" | "tunnel" | "other";
@@ -174,9 +174,9 @@ async function fetchLayer(url: string, bbox: BBox, zoom: number, signal?: AbortS
       resultOffset: String(page * PAGE_SIZE),
       resultRecordCount: String(PAGE_SIZE),
     });
-    const batch = await arcgisFeatures(`${url}/0/query?${qp}`, signal);
+    const { features: batch, truncated } = await arcgisPage(`${url}/0/query?${qp}`, signal);
     features.push(...batch);
-    if (batch.length < PAGE_SIZE) return { features, truncated: false };
+    if (batch.length < PAGE_SIZE) return { features, truncated };
   }
   return { features, truncated: true };
 }
@@ -227,7 +227,7 @@ export async function loadClaimMarkers(
 /** One line describing what the claim icons in view show, or why some are missing. */
 export function markerNote(r: Omit<ClaimMarkerResult, "active">): string {
   const notes: string[] = [];
-  if (r.failed.length === 2) notes.push("Couldn't load claim icons from BLM. The pink and cyan claim areas still show; tap a spot to check it.");
+  if (r.failed.length === 2) notes.push("Couldn't load claim icons from BLM. Tap a spot to check it.");
   else if (r.failed.includes("active")) notes.push("Couldn't load active claim icons from BLM. Tap a spot to check it.");
   else if (r.failed.includes("closed")) notes.push("Couldn't load closed claim icons from BLM. Tap a spot to check it.");
   if (r.closed.length && !r.coverChecked && !r.zoomedOut) notes.push("Closed claims couldn't be compared with active ones, so they show as outlines (not checked).");

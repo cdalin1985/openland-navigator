@@ -44,7 +44,7 @@ export default function OfflineAreas({ getViewBBox, onGoTo }: Props) {
       setAreas(listAreas());
       setMessage(`Saved: ${summary.featureCount.toLocaleString("en-US")} land records and ${summary.tileCount.toLocaleString("en-US")} map tiles (${(summary.bytes / 1e6).toFixed(1)} MB).`);
     } catch (e) {
-      setMessage(`Couldn't save this area (${e instanceof Error ? e.message : "download failed"}). Nothing was saved; try again with a better signal.`);
+      setMessage(`Couldn't save this area (${e instanceof Error ? e.message : "download failed"}). Nothing was saved. Try again with a better signal.`);
     } finally {
       setProgress(null);
     }
@@ -59,9 +59,9 @@ export default function OfflineAreas({ getViewBBox, onGoTo }: Props) {
   return (
     <div className="about-card">
       <small>OFFLINE AREAS</small>
-      <p>No signal at the creek? Save the area first. Land checks, dig-spot checks and claim-box checks then work from the saved copy, marked with the date you saved it.</p>
+      <p>Save a field copy before you leave. Point checks show the date of the saved data.</p>
       <button className="save-current" disabled={Boolean(progress)} onClick={save}>
-        {progress ? `${progress.label} ${pct}%` : "📥 Save this map view for offline"}
+        {progress ? `${progress.label} ${pct}%` : "Save this view offline"}
       </button>
       {message && <p role="status">{message}</p>}
       {areas.length > 0 && (
@@ -84,7 +84,7 @@ export default function OfflineAreas({ getViewBBox, onGoTo }: Props) {
       )}
       <p>
         Saved: BLM active and closed claims, county parcels, public land ownership, BLM withdrawals, wilderness, USGS stream lines, and USGS imagery, topo and water-label tiles (zoom 10–16).
-        Not saved: Google satellite (Google&apos;s terms forbid it), the 2025 NAIP close-up layer, USGS mine records, and the upstream gold check. Claims change, so refresh areas before each trip.
+        Google satellite, NAIP imagery, historical scans and upstream analysis require a connection. Claims change, so refresh areas before each trip.
       </p>
     </div>
   );

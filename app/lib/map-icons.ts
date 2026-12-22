@@ -4,7 +4,7 @@
  *
  * Rentals share one purple circle (the "places to stay" colour) with a white
  * picture for each kind. Claims use the claim colours already on the map:
- * active claims are pink circles, closed claims are squares (cyan when no active
+ * active claims are rose circles, closed claims are squares (cyan when no active
  * claim sits on them in BLM's map, grey when one does, a cyan outline when that
  * hasn't been checked), with a picture for the claim type. Circles vs squares keep
  * active and closed apart without colour.
@@ -13,7 +13,7 @@ import type { CabinKind } from "./cabins.ts";
 import type { ClaimType } from "./claim-markers.ts";
 
 export const RENTAL_COLOR = "#7c3aed";
-export const ACTIVE_CLAIM_COLOR = "#e600a9";
+export const ACTIVE_CLAIM_COLOR = "#b83a53";
 export const CLOSED_CLAIM_COLOR = "#0891b2";
 export const COVERED_CLAIM_COLOR = "#64748b";
 /** Outline colour and dark fill for closed claims not yet compared with active ones. */

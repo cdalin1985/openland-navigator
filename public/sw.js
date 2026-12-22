@@ -48,8 +48,8 @@ self.addEventListener("fetch", event => {
     event.respondWith(
       caches.open(SHELL_CACHE).then(async cache => {
         const hit = await cache.match(request);
-        if (hit) return hit;
-        const response = await fetch(request);
+        if (hit && !/\.(svg|webmanifest)$/.test(url.pathname)) return hit;
+        const response = await fetch(request).catch(error => { if (hit) return hit; throw error; });
         if (response.ok) cache.put(request, response.clone());
         return response;
       }),
