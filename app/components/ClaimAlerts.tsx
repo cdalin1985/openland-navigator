@@ -8,7 +8,7 @@
  * (for the count on the More button); the card shows its state.
  */
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
-import { MAX_WATCHES_PER_PERSON, eventKey, newChangesForWatch, type WatchArea } from "../lib/alerts";
+import { MAX_WATCHES_PER_PERSON, eventKey, newChangesForWatch, seenBatches, type WatchArea } from "../lib/alerts";
 import { STALE_AFTER_DAYS, daysSinceUpdate, type ClaimChange, type ClaimChanges } from "../lib/claim-changes";
 import type { BBox } from "../lib/offline";
 
@@ -113,8 +113,11 @@ export default function ClaimAlerts({ alerts, getViewBBox, onGoTo, onOpenChange 
     setBusy(true);
     setMessage("");
     try {
-      const res = await fetch("/api/watches/seen", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ items }) });
-      if (!res.ok) setMessage("Couldn't mark those as seen. Try again.");
+      // One request per batch: the server takes at most MAX_SEEN_PER_REQUEST keys at a time.
+      for (const batch of seenBatches(items)) {
+        const res = await fetch("/api/watches/seen", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ items: batch }) });
+        if (!res.ok) { setMessage("Couldn't mark all of those as seen. Try again."); break; }
+      }
       await reload();
     } catch {
       setMessage("Couldn't reach OpenLand. Check your connection and try again.");
