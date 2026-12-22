@@ -77,3 +77,27 @@ export function newChangesForWatch(changes: Pick<ClaimChanges, "events">, watch:
 export function seenPruneDate(now: Date = new Date()): string {
   return new Date(now.getTime() - SEEN_KEEP_DAYS * 86_400_000).toISOString().slice(0, 10);
 }
+
+export type SeenItem = { id: number; keys: string[] };
+
+/**
+ * Split seen-marks into requests the server accepts: at most `max` keys each
+ * (one area's keys may be split across requests). Overlapping areas repeat the
+ * same changes, so "Mark all seen" can easily pass the limit in one go.
+ */
+export function seenBatches(items: SeenItem[], max: number = MAX_SEEN_PER_REQUEST): SeenItem[][] {
+  const batches: SeenItem[][] = [];
+  let current: SeenItem[] = [];
+  let size = 0;
+  for (const { id, keys } of items) {
+    for (let i = 0; i < keys.length;) {
+      if (size === max) { batches.push(current); current = []; size = 0; }
+      const take = keys.slice(i, i + max - size);
+      current.push({ id, keys: take });
+      size += take.length;
+      i += take.length;
+    }
+  }
+  if (current.length) batches.push(current);
+  return batches;
+}

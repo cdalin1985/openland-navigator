@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  MAX_SEEN_PER_REQUEST, MAX_WATCHES_PER_PERSON, boxSquareMiles, changesForWatch, eventKey, isEventKey, newChangesForWatch, seenPruneDate, watchBoxProblem,
+  MAX_SEEN_PER_REQUEST, MAX_WATCHES_PER_PERSON, boxSquareMiles, changesForWatch, eventKey, isEventKey, newChangesForWatch, seenBatches, seenPruneDate, watchBoxProblem,
 } from "../app/lib/alerts.ts";
 import { handleCreateWatch, handleDeleteWatch, handleListWatches, handleMarkSeen, userEmail } from "../app/lib/alerts-api.ts";
 
@@ -129,4 +129,29 @@ test("marking seen: own areas only, valid keys only, and it shows up in the list
   assert.equal(store.seen.get(2), undefined, "someone else's area is never written");
   const list = await (await handleListWatches(req("GET", "/api/watches", { headers: asUser }), deps)).json();
   assert.deepEqual(list.watches[0].seen, keys);
+});
+
+test("Mark all seen is split into requests the server accepts, even with overlapping areas", async () => {
+  // Codex review on #16: ten overlapping areas sharing 201 changes = 2,010 keys, over the 2,000 limit.
+  const keys = Array.from({ length: 201 }, (_, i) => `2026-12-20:closed:MT${i}`);
+  const items = Array.from({ length: 10 }, (_, i) => ({ id: i + 1, keys }));
+  const batches = seenBatches(items);
+  assert.equal(batches.length, 2);
+  for (const b of batches) {
+    assert.ok(b.reduce((n, it) => n + it.keys.length, 0) <= MAX_SEEN_PER_REQUEST);
+    assert.ok(b.length <= MAX_WATCHES_PER_PERSON);
+  }
+  const flat = batches.flat().flatMap(it => it.keys.map(k => `${it.id}|${k}`));
+  assert.equal(flat.length, 2010);
+  assert.equal(new Set(flat).size, 2010, "every key of every area is sent exactly once");
+  assert.deepEqual(seenBatches([{ id: 1, keys: ["a", "b", "c"] }, { id: 2, keys: ["d"] }], 2), [[{ id: 1, keys: ["a", "b"] }], [{ id: 1, keys: ["c"] }, { id: 2, keys: ["d"] }]]);
+  assert.deepEqual(seenBatches([]), []);
+
+  // And each batch is accepted by the real handler, so all 2,010 marks are saved.
+  const store = memoryStore();
+  const deps = { store, now: () => new Date("2026-12-22T00:00:00Z") };
+  for (let i = 0; i < 10; i++) await handleCreateWatch(req("POST", "/api/watches", { headers: asUser, body: { box } }), deps);
+  assert.equal((await handleMarkSeen(req("POST", "/api/watches/seen", { headers: asUser, body: { items } }), deps)).status, 400, "one big request is refused");
+  for (const batch of batches) assert.equal((await handleMarkSeen(req("POST", "/api/watches/seen", { headers: asUser, body: { items: batch } }), deps)).status, 200);
+  for (let id = 1; id <= 10; id++) assert.equal(store.seen.get(id).length, 201);
 });
